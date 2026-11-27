@@ -22,6 +22,11 @@ struct FieldDeclaration {
     FieldType type;
 };
 
+struct TypeInfo {
+    std::size_t size;
+    std::size_t alignment;
+};
+
 struct FieldLayout {
     std::string name;
     FieldType type;
@@ -40,9 +45,14 @@ struct LayoutResult {
     std::size_t tail_padding = 0;
 };
 
-struct TypeInfo {
-    std::size_t size;
-    std::size_t alignment;
+struct LayoutComparison {
+    LayoutResult original;
+    LayoutResult optimized;
+
+    std::vector<FieldDeclaration> optimized_declarations;
+
+    std::size_t bytes_saved = 0;
+    double percentage_saved = 0.0;
 };
 
 TypeInfo get_type_info(FieldType type);
@@ -51,6 +61,11 @@ LayoutResult calculate_layout(
     const std::vector<FieldDeclaration>& declarations
 );
 
+LayoutComparison compare_field_order(
+    const std::vector<FieldDeclaration>& declarations
+);
+
 } // namespace memora::memory
 
 #endif
+

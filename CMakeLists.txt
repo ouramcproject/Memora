@@ -1,3 +1,4 @@
+
 cmake_minimum_required(VERSION 3.20)
 
 project(Memora
@@ -43,3 +44,4 @@ add_test(
     NAME MemoraEngineTests
     COMMAND memora_tests
 )
+

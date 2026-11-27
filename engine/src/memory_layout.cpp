@@ -37,7 +37,7 @@ std::size_t align_up(
         return offset;
     }
 
-    return offset + (alignment - remainder);
+    return offset + alignment - remainder;
 }
 
 } // anonymous namespace
@@ -107,4 +107,53 @@ LayoutResult calculate_layout(
     return result;
 }
 
+LayoutComparison compare_field_order(
+    const std::vector<FieldDeclaration>& declarations
+) {
+    LayoutComparison comparison;
+
+    comparison.original = calculate_layout(declarations);
+
+    comparison.optimized_declarations = declarations;
+
+    std::stable_sort(
+        comparison.optimized_declarations.begin(),
+        comparison.optimized_declarations.end(),
+        [](const FieldDeclaration& left,
+           const FieldDeclaration& right) {
+
+            const TypeInfo left_info = get_type_info(left.type);
+            const TypeInfo right_info = get_type_info(right.type);
+
+            if (left_info.alignment != right_info.alignment) {
+                return left_info.alignment > right_info.alignment;
+            }
+
+            return left_info.size > right_info.size;
+        }
+    );
+
+    comparison.optimized = calculate_layout(
+        comparison.optimized_declarations
+    );
+
+    if (comparison.original.total_size >
+        comparison.optimized.total_size) {
+
+        comparison.bytes_saved =
+            comparison.original.total_size -
+            comparison.optimized.total_size;
+    }
+
+    if (comparison.original.total_size > 0) {
+        comparison.percentage_saved =
+            static_cast<double>(comparison.bytes_saved) /
+            static_cast<double>(comparison.original.total_size) *
+            100.0;
+    }
+
+    return comparison;
+}
+
 } // namespace memora::memory
+

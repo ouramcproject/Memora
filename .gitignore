@@ -1,0 +1,20 @@
+# CMake build directories
+build/
+cmake-build-*/
+
+# Compiled binaries and object files
+*.o
+*.a
+*.so
+*.exe
+
+# WebAssembly build outputs
+*.wasm
+*.js.map
+
+# Editor files
+.vscode/
+.idea/
+
+# Temporary files
+*.tmp

@@ -1,0 +1,7 @@
+/home/mithun/Memora/build-wasm/CMakeFiles/memora_core.dir
+/home/mithun/Memora/build-wasm/CMakeFiles/memora_cli.dir
+/home/mithun/Memora/build-wasm/CMakeFiles/memora_tests.dir
+/home/mithun/Memora/build-wasm/CMakeFiles/memora_wasm.dir
+/home/mithun/Memora/build-wasm/CMakeFiles/test.dir
+/home/mithun/Memora/build-wasm/CMakeFiles/edit_cache.dir
+/home/mithun/Memora/build-wasm/CMakeFiles/rebuild_cache.dir

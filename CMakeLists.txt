@@ -45,3 +45,33 @@ add_test(
     COMMAND memora_tests
 )
 
+# WebAssembly frontend bridge
+if(EMSCRIPTEN)
+    add_executable(memora_wasm
+        wasm/bindings.cpp
+    )
+
+    target_link_libraries(memora_wasm
+        PRIVATE
+            memora_core
+    )
+
+    set_target_properties(memora_wasm PROPERTIES
+        OUTPUT_NAME "memora"
+        SUFFIX ".js"
+    )
+
+    target_link_options(memora_wasm
+        PRIVATE
+            "--bind"
+            "-sMODULARIZE=1"
+            "-sEXPORT_NAME=createMemoraModule"
+            "-sALLOW_MEMORY_GROWTH=1"
+            "-sENVIRONMENT=web"
+    )
+
+    set_target_properties(memora_wasm PROPERTIES
+        RUNTIME_OUTPUT_DIRECTORY
+            "${CMAKE_SOURCE_DIR}/web"
+    )
+endif()

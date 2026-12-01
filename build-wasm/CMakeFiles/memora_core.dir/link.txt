@@ -1,0 +1,2 @@
+/home/mithun/tools/emsdk/upstream/emscripten/emar qc libmemora_core.a CMakeFiles/memora_core.dir/engine/src/engine.cpp.o CMakeFiles/memora_core.dir/engine/src/memory_layout.cpp.o
+/home/mithun/tools/emsdk/upstream/emscripten/emranlib libmemora_core.a

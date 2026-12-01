@@ -1,0 +1,101 @@
+
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+
+    <title>Memora | Memory Engineering Workbench</title>
+
+    <link rel="stylesheet" href="style.css">
+</head>
+
+<body>
+    <header>
+        <h1>Memora</h1>
+        <p>Memory & Performance Engineering Workbench</p>
+    </header>
+
+    <main>
+        <nav class="tabs">
+            <button class="mode-tab active" data-mode="analyze">
+                Memory Layout Analyzer
+            </button>
+
+            <button class="mode-tab" data-mode="optimize">
+                Memory Layout Optimization
+            </button>
+        </nav>
+
+        <section class="panel">
+            <h2>Structure Definition</h2>
+
+            <label for="structName">Structure name</label>
+            <input id="structName" value="Example">
+
+            <div id="fields"></div>
+
+            <button id="addFieldBtn">+ Add Field</button>
+            <button id="analyzeBtn">Analyze Layout</button>
+            <button id="resetBtn">Reset</button>
+        </section>
+
+        <section class="panel">
+            <h2>Memory Results</h2>
+
+            <p>Structure Size:
+                <strong id="sizeMetric">—</strong>
+            </p>
+
+            <p>Data Size:
+                <strong id="dataMetric">—</strong>
+            </p>
+
+            <p>Padding:
+                <strong id="paddingMetric">—</strong>
+            </p>
+
+            <p>Alignment:
+                <strong id="alignMetric">—</strong>
+            </p>
+        </section>
+
+        <section class="panel">
+            <h2>Memory Map</h2>
+            <div id="memoryMap"></div>
+        </section>
+
+        <section class="panel">
+            <h2>Field Details</h2>
+
+            <table>
+                <thead>
+                    <tr>
+                        <th>Field</th>
+                        <th>Type</th>
+                        <th>Offset</th>
+                        <th>Size</th>
+                        <th>Padding</th>
+                    </tr>
+                </thead>
+
+                <tbody id="detailsBody"></tbody>
+            </table>
+        </section>
+
+        <section id="optimizationPanel" class="panel hidden">
+            <h2>Optimization Comparison</h2>
+
+            <p>Original Size: <strong id="originalSize">—</strong></p>
+            <p>Optimized Size: <strong id="optimizedSize">—</strong></p>
+            <p>Bytes Saved: <strong id="savedBytes">—</strong></p>
+            <p>Reduction: <strong id="savedPercent">—</strong></p>
+
+            <p id="optimizationNote"></p>
+        </section>
+    </main>
+
+    <script src="memora.js"></script>
+    <script src="app.js"></script>
+</body>
+</html>

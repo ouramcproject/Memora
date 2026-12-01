@@ -1,0 +1,232 @@
+
+* {
+    box-sizing: border-box;
+}
+
+body {
+    margin: 0;
+    font-family: Arial, sans-serif;
+    background: #0b1120;
+    color: #e8eefc;
+}
+
+header {
+    padding: 28px 40px;
+    background: #111c30;
+    border-bottom: 1px solid #263651;
+}
+
+header h1 {
+    margin: 0;
+    color: #63a4ff;
+    font-size: 30px;
+}
+
+header p {
+    margin: 8px 0 0;
+    color: #94a8c8;
+}
+
+main {
+    max-width: 1200px;
+    margin: 30px auto;
+    padding: 0 20px;
+}
+
+.tabs {
+    display: flex;
+    gap: 10px;
+    margin-bottom: 20px;
+}
+
+button {
+    padding: 11px 16px;
+    border: 1px solid #355078;
+    border-radius: 8px;
+    background: #172640;
+    color: #dce9ff;
+    cursor: pointer;
+}
+
+button:hover {
+    background: #25436b;
+}
+
+.mode-tab.active {
+    background: #367bd5;
+    border-color: #559bff;
+    color: white;
+}
+
+.panel {
+    background: #121d30;
+    border: 1px solid #263953;
+    border-radius: 12px;
+    padding: 22px;
+    margin-bottom: 20px;
+}
+
+h2 {
+    margin-top: 0;
+    font-size: 20px;
+    color: #9cc4ff;
+}
+
+label {
+    display: block;
+    margin: 12px 0 6px;
+    color: #a9bad5;
+}
+
+input,
+select {
+    padding: 10px;
+    border: 1px solid #344b6b;
+    border-radius: 6px;
+    background: #0b1424;
+    color: #e8eefc;
+}
+
+#structName {
+    width: 100%;
+    max-width: 300px;
+}
+
+#fields {
+    margin: 15px 0;
+}
+
+.field-row {
+    display: flex;
+    gap: 10px;
+    margin-bottom: 10px;
+}
+
+.field-row input {
+    flex: 1;
+    min-width: 0;
+}
+
+.field-row select {
+    width: 140px;
+}
+
+.remove-field {
+    color: #ff9ba8;
+}
+
+#analyzeBtn {
+    background: #347fd9;
+    border-color: #559bff;
+    font-weight: bold;
+}
+
+.metrics {
+    display: grid;
+    grid-template-columns: repeat(4, 1fr);
+    gap: 15px;
+}
+
+.metrics p {
+    padding: 15px;
+    background: #0b1424;
+    border: 1px solid #263953;
+    border-radius: 8px;
+}
+
+.metrics strong {
+    color: #68d7bd;
+}
+
+#memoryMap {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 6px;
+    min-height: 50px;
+}
+
+.memory-block {
+    padding: 14px;
+    background: #24558c;
+    border: 1px solid #4d91d9;
+    border-radius: 6px;
+    color: white;
+    flex-grow: 1;
+    min-width: 60px;
+}
+
+.memory-block.padding {
+    background: #303b4e;
+    border-color: #56647a;
+}
+
+.memory-block strong,
+.memory-block small {
+    display: block;
+}
+
+.memory-block small {
+    margin-top: 5px;
+    color: #c2d5ee;
+    font-size: 11px;
+}
+
+table {
+    width: 100%;
+    border-collapse: collapse;
+}
+
+th,
+td {
+    padding: 12px;
+    border-bottom: 1px solid #2b3b54;
+    text-align: left;
+}
+
+th {
+    color: #8eadd8;
+    font-size: 13px;
+}
+
+td {
+    color: #d7e3f6;
+}
+
+.hidden {
+    display: none;
+}
+
+#optimizationNote {
+    color: #8ea6c8;
+}
+
+@media (max-width: 700px) {
+    header {
+        padding: 22px;
+    }
+
+    .tabs {
+        flex-direction: column;
+    }
+
+    .metrics {
+        grid-template-columns: repeat(2, 1fr);
+    }
+
+    .field-row {
+        flex-wrap: wrap;
+    }
+
+    .field-row select {
+        width: 100%;
+    }
+
+    table {
+        font-size: 12px;
+    }
+
+    th,
+    td {
+        padding: 8px 5px;
+    }
+}

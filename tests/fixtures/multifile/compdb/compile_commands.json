@@ -1,0 +1,12 @@
+[
+  {
+    "directory": "/home/mithun/Memora",
+    "command": "clang++ -std=c++17 -I/home/mithun/Memora/tests/fixtures/multifile -c /home/mithun/Memora/tests/fixtures/multifile/module_a.cpp",
+    "file": "/home/mithun/Memora/tests/fixtures/multifile/module_a.cpp"
+  },
+  {
+    "directory": "/home/mithun/Memora",
+    "command": "clang++ -std=c++17 -I/home/mithun/Memora/tests/fixtures/multifile -c /home/mithun/Memora/tests/fixtures/multifile/module_b.cpp",
+    "file": "/home/mithun/Memora/tests/fixtures/multifile/module_b.cpp"
+  }
+]

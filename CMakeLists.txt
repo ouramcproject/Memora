@@ -75,3 +75,51 @@ if(EMSCRIPTEN)
             "${CMAKE_SOURCE_DIR}/web"
     )
 endif()
+# Native Clang-based C/C++ code understanding frontend.
+# Kept separate from the Emscripten/WASM build.
+if(NOT EMSCRIPTEN)
+
+    find_package(LLVM REQUIRED CONFIG)
+
+    find_package(Clang REQUIRED CONFIG
+        PATHS "${LLVM_DIR}/../clang"
+    )
+
+    add_executable(memora_analyze
+        compiler/clang_frontend/main.cpp
+    )
+
+    target_include_directories(memora_analyze SYSTEM PRIVATE
+        ${LLVM_INCLUDE_DIRS}
+        ${CLANG_INCLUDE_DIRS}
+    )
+
+    target_link_libraries(memora_analyze PRIVATE
+        clang-cpp
+        LLVM
+    )
+
+    target_compile_features(memora_analyze PRIVATE
+        cxx_std_17
+    )
+
+    find_package(Python3 COMPONENTS Interpreter REQUIRED)
+
+    add_test(
+        NAME MemoraClangAnalyzerTests
+        COMMAND ${Python3_EXECUTABLE}
+            ${CMAKE_SOURCE_DIR}/tests/test_clang_analyzer.py
+            $<TARGET_FILE:memora_analyze>
+            ${CMAKE_SOURCE_DIR}/tests/fixtures/analyzer_sample.cpp
+    )
+
+    add_test(
+        NAME MemoraClangMultiFileTests
+        COMMAND ${Python3_EXECUTABLE}
+            ${CMAKE_SOURCE_DIR}/tests/test_clang_multifile.py
+            $<TARGET_FILE:memora_analyze>
+            ${CMAKE_SOURCE_DIR}/tests/fixtures/multifile/module_a.cpp
+            ${CMAKE_SOURCE_DIR}/tests/fixtures/multifile/module_b.cpp
+    )
+
+endif()

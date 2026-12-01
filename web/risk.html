@@ -1,0 +1,513 @@
+
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>Memora | Memory Risk Analyzer</title>
+
+<style>
+* {
+    box-sizing: border-box;
+}
+
+body {
+    margin: 0;
+    font-family: Arial, sans-serif;
+    background: #10141d;
+    color: #e8edf5;
+}
+
+header {
+    padding: 24px;
+    background: #171e2b;
+    border-bottom: 1px solid #303b4e;
+}
+
+header h1 {
+    margin: 0 0 8px;
+    color: #73b7ff;
+}
+
+header p {
+    margin: 0;
+    color: #aab7ca;
+}
+
+main {
+    max-width: 1200px;
+    margin: auto;
+    padding: 24px;
+}
+
+.panel {
+    background: #171e2b;
+    border: 1px solid #303b4e;
+    border-radius: 12px;
+    padding: 20px;
+    margin-bottom: 20px;
+}
+
+button, input {
+    padding: 11px;
+    border-radius: 7px;
+    border: 1px solid #3b4b63;
+    background: #202b3c;
+    color: white;
+}
+
+button {
+    cursor: pointer;
+    background: #1769aa;
+    border: none;
+    font-weight: bold;
+}
+
+button:hover {
+    background: #2584d0;
+}
+
+.metrics {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(150px, 1fr));
+    gap: 12px;
+}
+
+.metric {
+    background: #202b3c;
+    padding: 16px;
+    border-radius: 9px;
+}
+
+.metric strong {
+    display: block;
+    font-size: 26px;
+    color: #73b7ff;
+    margin-top: 8px;
+}
+
+.controls {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 10px;
+    align-items: center;
+}
+
+#status {
+    color: #aab7ca;
+    margin-top: 12px;
+}
+
+table {
+    width: 100%;
+    border-collapse: collapse;
+    margin-top: 15px;
+}
+
+th, td {
+    text-align: left;
+    padding: 12px;
+    border-bottom: 1px solid #303b4e;
+    vertical-align: top;
+}
+
+th {
+    color: #73b7ff;
+}
+
+.high {
+    color: #ff7777;
+    font-weight: bold;
+}
+
+.medium {
+    color: #ffc66d;
+    font-weight: bold;
+}
+
+.low {
+    color: #7ed9a3;
+    font-weight: bold;
+}
+
+code {
+    color: #c6dcff;
+    overflow-wrap: anywhere;
+}
+
+.finding {
+    margin: 10px 0;
+    padding: 14px;
+    background: #202b3c;
+    border-radius: 8px;
+    border-left: 4px solid #ffc66d;
+}
+
+.finding.high-border {
+    border-left-color: #ff7777;
+}
+
+.finding small {
+    color: #aab7ca;
+}
+
+.hidden {
+    display: none;
+}
+
+footer {
+    color: #8291a8;
+    text-align: center;
+    padding: 20px;
+}
+
+@media (max-width: 700px) {
+    main {
+        padding: 12px;
+    }
+
+    .panel {
+        padding: 14px;
+    }
+
+    table {
+        font-size: 13px;
+    }
+
+    th, td {
+        padding: 8px;
+    }
+}
+</style>
+</head>
+
+<body>
+
+<header>
+    <h1>Memora</h1>
+    <p>Memory Risk & Performance Analyzer</p>
+</header>
+
+<main>
+
+<section class="panel">
+    <h2>Analyze C/C++ Project</h2>
+    <p>Select your project folder. Files are analyzed locally in your browser.</p>
+
+    <div class="controls">
+        <input type="file" id="folderInput" webkitdirectory multiple>
+        <button id="analyzeBtn">Analyze Project</button>
+        <button id="downloadBtn" disabled>Download Report</button>
+    </div>
+
+    <div id="status">Waiting for project folder...</div>
+</section>
+
+<section class="panel">
+    <h2>Project Risk Summary</h2>
+
+    <div class="metrics">
+        <div class="metric">
+            Files Scanned
+            <strong id="filesCount">0</strong>
+        </div>
+
+        <div class="metric">
+            High Risk
+            <strong id="highCount">0</strong>
+        </div>
+
+        <div class="metric">
+            Medium Risk
+            <strong id="mediumCount">0</strong>
+        </div>
+
+        <div class="metric">
+            Performance Hints
+            <strong id="performanceCount">0</strong>
+        </div>
+    </div>
+</section>
+
+<section class="panel">
+    <h2>Detected Findings</h2>
+
+    <div class="controls">
+        <input id="searchInput" type="text"
+               placeholder="Search file or finding...">
+    </div>
+
+    <div id="findings">
+        <p>No analysis results yet.</p>
+    </div>
+</section>
+
+</main>
+
+<footer>
+    Memora — Memory & Performance Engineering Workbench
+</footer>
+
+<script>
+"use strict";
+
+const folderInput = document.getElementById("folderInput");
+const analyzeBtn = document.getElementById("analyzeBtn");
+const downloadBtn = document.getElementById("downloadBtn");
+const statusBox = document.getElementById("status");
+const findingsBox = document.getElementById("findings");
+const searchInput = document.getElementById("searchInput");
+
+let selectedFiles = [];
+let allFindings = [];
+let scannedCount = 0;
+
+const extensions = /\.(c|h|cpp|cc|cxx|hpp|hh|hxx)$/i;
+
+const rules = [
+    {
+        name: "Manual memory allocation",
+        pattern: /\b(new|malloc|calloc|realloc)\b/g,
+        severity: "High",
+        category: "Memory management",
+        advice: "Review ownership and ensure the allocated memory is released. Consider RAII, std::vector, std::string, or smart pointers."
+    },
+    {
+        name: "Manual memory release",
+        pattern: /\b(delete|free)\b/g,
+        severity: "Medium",
+        category: "Memory management",
+        advice: "Check that the release operation matches the allocation type and occurs exactly once."
+    },
+    {
+        name: "Raw pointer declaration",
+        pattern: /\b[A-Za-z_]\w*(?:\s*::\s*[A-Za-z_]\w*)?\s*\*\s*[A-Za-z_]\w+/g,
+        severity: "Medium",
+        category: "Pointer usage",
+        advice: "Review pointer ownership, lifetime, nullability, and whether a reference or smart pointer is safer."
+    },
+    {
+        name: "Potentially unsafe C string function",
+        pattern: /\b(strcpy|strcat|sprintf|gets)\s*\(/g,
+        severity: "High",
+        category: "Buffer safety",
+        advice: "Check destination capacity and input length. Prefer bounded operations or safer C++ string handling."
+    },
+    {
+        name: "C-style cast",
+        pattern: /\(\s*(int|char|float|double|long|short|void)\s*\*?\s*\)/g,
+        severity: "Medium",
+        category: "Type safety",
+        advice: "Review whether the cast is valid. Prefer explicit C++ casts where appropriate."
+    },
+    {
+        name: "Potential large object passed by value",
+        pattern: /\b[A-Z]\w*\s+[A-Za-z_]\w*\s*\(\s*(?:const\s+)?[A-Z]\w*\s+[A-Za-z_]\w*\s*\)/g,
+        severity: "Low",
+        category: "Performance",
+        advice: "If the object is large and does not need to be copied, consider passing it by const reference."
+    },
+    {
+        name: "Nested loop pattern",
+        pattern: /\bfor\s*\([^)]*\)\s*\{[\s\S]{0,500}\bfor\s*\(/g,
+        severity: "Low",
+        category: "Performance",
+        advice: "Inspect the loop complexity and workload. Nested loops may be expensive for large inputs."
+    }
+];
+
+function cleanLine(line) {
+    return line
+        .replace(/\/\/.*$/, "")
+        .trim();
+}
+
+function addFinding(file, lineNumber, rule, sourceLine) {
+    allFindings.push({
+        file,
+        line: lineNumber,
+        name: rule.name,
+        severity: rule.severity,
+        category: rule.category,
+        advice: rule.advice,
+        source: sourceLine.trim()
+    });
+}
+
+function scanFile(filePath, source) {
+    const lines = source.split(/\r?\n/);
+
+    for (let i = 0; i < lines.length; i++) {
+        const originalLine = lines[i];
+        const line = cleanLine(originalLine);
+
+        if (!line || line.startsWith("#")) {
+            continue;
+        }
+
+        for (const rule of rules) {
+            rule.pattern.lastIndex = 0;
+
+            if (rule.pattern.test(line)) {
+                addFinding(filePath, i + 1, rule, originalLine);
+            }
+        }
+    }
+}
+
+function renderFindings() {
+    const query = searchInput.value.toLowerCase();
+
+    const filtered = allFindings.filter(item =>
+        item.file.toLowerCase().includes(query) ||
+        item.name.toLowerCase().includes(query) ||
+        item.category.toLowerCase().includes(query) ||
+        item.source.toLowerCase().includes(query)
+    );
+
+    if (filtered.length === 0) {
+        findingsBox.innerHTML = "<p>No matching findings.</p>";
+        return;
+    }
+
+    findingsBox.innerHTML = filtered.map(item => {
+        const severityClass = item.severity.toLowerCase();
+        const borderClass = item.severity === "High"
+            ? "high-border"
+            : "";
+
+        return `
+            <div class="finding ${borderClass}">
+                <strong class="${severityClass}">
+                    ${escapeHtml(item.severity)}:
+                    ${escapeHtml(item.name)}
+                </strong>
+
+                <br>
+
+                <small>
+                    ${escapeHtml(item.file)}
+                    — Line ${item.line}
+                    — ${escapeHtml(item.category)}
+                </small>
+
+                <p><code>${escapeHtml(item.source)}</code></p>
+
+                <p>${escapeHtml(item.advice)}</p>
+            </div>
+        `;
+    }).join("");
+}
+
+function escapeHtml(value) {
+    return String(value).replace(/[&<>"']/g, char => ({
+        "&": "&amp;",
+        "<": "&lt;",
+        ">": "&gt;",
+        '"': "&quot;",
+        "'": "&#39;"
+    }[char]));
+}
+
+async function analyzeProject() {
+    if (selectedFiles.length === 0) {
+        statusBox.textContent = "Select a project folder first.";
+        return;
+    }
+
+    allFindings = [];
+    scannedCount = 0;
+
+    statusBox.textContent = "Scanning project files...";
+
+    for (const file of selectedFiles) {
+        try {
+            const source = await file.text();
+            scanFile(file.webkitRelativePath || file.name, source);
+            scannedCount++;
+        } catch (error) {
+            console.error("Could not read file:", file.name, error);
+        }
+    }
+
+    const high = allFindings.filter(f => f.severity === "High").length;
+    const medium = allFindings.filter(f => f.severity === "Medium").length;
+    const performance = allFindings.filter(f => f.category === "Performance").length;
+
+    document.getElementById("filesCount").textContent = scannedCount;
+    document.getElementById("highCount").textContent = high;
+    document.getElementById("mediumCount").textContent = medium;
+    document.getElementById("performanceCount").textContent = performance;
+
+    downloadBtn.disabled = false;
+
+    renderFindings();
+
+    statusBox.textContent =
+        `Analysis complete. ${scannedCount} files scanned, ` +
+        `${allFindings.length} potential findings detected.`;
+}
+
+function downloadReport() {
+    const report = `
+<!DOCTYPE html>
+<html>
+<head>
+<meta charset="UTF-8">
+<title>Memora Risk Report</title>
+<style>
+body{font-family:Arial;margin:30px;color:#222}
+h1{color:#1769aa}
+.finding{padding:12px;border-bottom:1px solid #ddd}
+.high{color:#c62828}
+.medium{color:#b26a00}
+.low{color:#287a45}
+</style>
+</head>
+<body>
+<h1>Memora — Risk Analysis Report</h1>
+<p>Static heuristic analysis. Findings require manual review.</p>
+<p>Files scanned: ${scannedCount}</p>
+<p>Potential findings: ${allFindings.length}</p>
+${allFindings.map(item => `
+<div class="finding">
+<strong class="${item.severity.toLowerCase()}">
+${escapeHtml(item.severity)} — ${escapeHtml(item.name)}
+</strong>
+<p>${escapeHtml(item.file)} : line ${item.line}</p>
+<p><code>${escapeHtml(item.source)}</code></p>
+<p>${escapeHtml(item.advice)}</p>
+</div>
+`).join("")}
+</body>
+</html>`;
+
+    const blob = new Blob([report], {
+        type: "text/html;charset=utf-8"
+    });
+
+    const url = URL.createObjectURL(blob);
+    const link = document.createElement("a");
+
+    link.href = url;
+    link.download = "memora-risk-report.html";
+    link.click();
+
+    URL.revokeObjectURL(url);
+}
+
+folderInput.addEventListener("change", () => {
+    selectedFiles = Array.from(folderInput.files)
+        .filter(file => extensions.test(file.name));
+
+    statusBox.textContent =
+        `${selectedFiles.length} C/C++ source and header files selected.`;
+});
+
+analyzeBtn.addEventListener("click", analyzeProject);
+downloadBtn.addEventListener("click", downloadReport);
+searchInput.addEventListener("input", renderFindings);
+</script>
+
+</body>
+</html>

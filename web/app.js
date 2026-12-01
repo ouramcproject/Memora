@@ -2,6 +2,7 @@
 let wasmModule = null;
 
 const fieldsContainer = document.getElementById("fields");
+
 const typeOptions = [
     "char",
     "int32",
@@ -10,6 +11,10 @@ const typeOptions = [
     "int64",
     "float64"
 ];
+
+// ============================================================
+// FIELD EDITOR
+// ============================================================
 
 function addField(name = "", type = "int32") {
     const row = document.createElement("div");
@@ -23,6 +28,7 @@ function addField(name = "", type = "int32") {
 
     typeOptions.forEach(typeName => {
         const option = document.createElement("option");
+
         option.value = typeName;
         option.textContent = typeName;
 
@@ -34,6 +40,7 @@ function addField(name = "", type = "int32") {
     });
 
     const removeButton = document.createElement("button");
+
     removeButton.textContent = "×";
     removeButton.className = "remove-field";
     removeButton.type = "button";
@@ -50,6 +57,10 @@ function addField(name = "", type = "int32") {
     fieldsContainer.appendChild(row);
 }
 
+// ============================================================
+// READ FIELDS
+// ============================================================
+
 function readFields() {
     return [...fieldsContainer.querySelectorAll(".field-row")]
         .map(row => ({
@@ -57,6 +68,10 @@ function readFields() {
             type: row.querySelector("select").value
         }));
 }
+
+// ============================================================
+// MEMORY LAYOUT DISPLAY
+// ============================================================
 
 function renderLayout(result) {
     const dataSize = result.fields.reduce(
@@ -79,40 +94,49 @@ function renderLayout(result) {
     const map = document.getElementById("memoryMap");
     map.replaceChildren();
 
-    let currentOffset = 0;
-
     result.fields.forEach(field => {
         if (field.padding_before > 0) {
             const paddingBlock = document.createElement("div");
             paddingBlock.className = "memory-block padding";
 
-            paddingBlock.innerHTML =
-                `<strong>Padding</strong>
-                 <small>Offset ${currentOffset} · ${field.padding_before} bytes</small>`;
+            const title = document.createElement("strong");
+            title.textContent = "Padding";
 
+            const details = document.createElement("small");
+            details.textContent =
+                `Offset ${field.offset - field.padding_before} · ` +
+                `${field.padding_before} bytes`;
+
+            paddingBlock.append(title, details);
             map.appendChild(paddingBlock);
-            currentOffset += field.padding_before;
         }
 
         const fieldBlock = document.createElement("div");
         fieldBlock.className = "memory-block";
 
-        fieldBlock.innerHTML =
-            `<strong>${field.name}</strong>
-             <small>${field.type} · Offset ${field.offset} · ${field.size} bytes</small>`;
+        const title = document.createElement("strong");
+        title.textContent = field.name;
 
+        const details = document.createElement("small");
+        details.textContent =
+            `${field.type} · Offset ${field.offset} · ` +
+            `${field.size} bytes`;
+
+        fieldBlock.append(title, details);
         map.appendChild(fieldBlock);
-        currentOffset = field.offset + field.size;
     });
 
     if (result.tail_padding > 0) {
         const tailBlock = document.createElement("div");
         tailBlock.className = "memory-block padding";
 
-        tailBlock.innerHTML =
-            `<strong>Tail Padding</strong>
-             <small>${result.tail_padding} bytes</small>`;
+        const title = document.createElement("strong");
+        title.textContent = "Tail Padding";
 
+        const details = document.createElement("small");
+        details.textContent = `${result.tail_padding} bytes`;
+
+        tailBlock.append(title, details);
         map.appendChild(tailBlock);
     }
 
@@ -138,6 +162,10 @@ function renderLayout(result) {
     });
 }
 
+// ============================================================
+// MEMORY ANALYSIS
+// ============================================================
+
 function analyze() {
     if (!wasmModule) {
         alert("C++ WebAssembly engine is still loading.");
@@ -160,6 +188,7 @@ function analyze() {
 
     try {
         const result = wasmModule.analyzeLayout(fields);
+
         renderLayout(result);
 
         const comparison = wasmModule.compareLayout(fields);
@@ -180,16 +209,153 @@ function analyze() {
             "Results calculated by the C++ engine.";
 
     } catch (error) {
-        console.error(error);
+        console.error("Memory analysis failed:", error);
         alert("C++ engine error. Check the browser console.");
     }
 }
+
+// ============================================================
+// C / C++ STRUCT PARSER
+// ============================================================
+
+function parseCppStruct() {
+    const input = document.getElementById("structInput");
+    const message = document.getElementById("parserMessage");
+
+    function showMessage(text, isError = false) {
+        message.textContent = text;
+        message.style.color = isError ? "#f87171" : "#93c5fd";
+    }
+
+    const source = input.value.trim();
+
+    if (!source) {
+        showMessage("Paste a C/C++ struct declaration first.", true);
+        return;
+    }
+
+    // Remove single-line and multi-line comments.
+    const cleanedSource = source
+        .replace(/\/\/.*$/gm, "")
+        .replace(/\/\*[\s\S]*?\*\//g, "");
+
+    // Find the structure declaration.
+    const structMatch = cleanedSource.match(
+        /\bstruct\s+([A-Za-z_]\w*)\s*\{([\s\S]*?)\}\s*;?/
+    );
+
+    if (!structMatch) {
+        showMessage(
+            "Invalid structure. Use: struct Name { fields; };",
+            true
+        );
+        return;
+    }
+
+    const structName = structMatch[1];
+    const structBody = structMatch[2];
+
+    // C/C++ types mapped to Memora's supported engine types.
+    const typeMap = {
+        "char": "char",
+        "signed char": "char",
+
+        "int": "int32",
+        "int32_t": "int32",
+
+        "unsigned int": "uint32",
+        "uint32_t": "uint32",
+
+        "float": "float32",
+        "double": "float64",
+
+        "long long": "int64",
+        "long long int": "int64",
+        "long long unsigned": "uint32",
+        "long long unsigned int": "uint32",
+        "int64_t": "int64"
+    };
+
+    const parsedFields = [];
+
+    const declarations = structBody
+        .split(";")
+        .map(declaration => declaration.trim())
+        .filter(Boolean);
+
+    for (const declaration of declarations) {
+        const fieldMatch = declaration.match(
+            /^(?:(?:const|volatile)\s+)*(unsigned\s+int|signed\s+char|long\s+long\s+unsigned\s+int|long\s+long\s+unsigned|long\s+long\s+int|long\s+long|int32_t|uint32_t|int64_t|char|int|float|double)\s+([A-Za-z_]\w*)$/
+        );
+
+        if (!fieldMatch) {
+            showMessage(
+                "Unsupported field declaration: " + declaration,
+                true
+            );
+            return;
+        }
+
+        const cppType = fieldMatch[1];
+        const fieldName = fieldMatch[2];
+
+        if (!typeMap[cppType]) {
+            showMessage(
+                "Unsupported C/C++ type: " + cppType,
+                true
+            );
+            return;
+        }
+
+        parsedFields.push({
+            name: fieldName,
+            type: typeMap[cppType]
+        });
+    }
+
+    if (parsedFields.length === 0) {
+        showMessage("No supported fields found.", true);
+        return;
+    }
+
+    const fieldNames = parsedFields.map(field => field.name);
+
+    if (new Set(fieldNames).size !== fieldNames.length) {
+        showMessage("Duplicate field names are not allowed.", true);
+        return;
+    }
+
+    // Load parsed fields into the existing field editor.
+    fieldsContainer.replaceChildren();
+
+    parsedFields.forEach(field => {
+        addField(field.name, field.type);
+    });
+
+    // Update structure name.
+    document.getElementById("structName").value = structName;
+
+    // Run the actual C++ WebAssembly analyzer.
+    analyze();
+
+    showMessage(
+        `Successfully parsed ${structName}: ` +
+        `${parsedFields.length} fields loaded.`
+    );
+}
+
+// ============================================================
+// BUTTON EVENTS
+// ============================================================
 
 document.getElementById("addFieldBtn")
     .addEventListener("click", () => addField());
 
 document.getElementById("analyzeBtn")
     .addEventListener("click", analyze);
+
+document.getElementById("parseStructBtn")
+    .addEventListener("click", parseCppStruct);
 
 document.getElementById("resetBtn")
     .addEventListener("click", () => {
@@ -200,8 +366,16 @@ document.getElementById("resetBtn")
         addField("enabled", "char");
 
         document.getElementById("structName").value = "Example";
+
+        document.getElementById("structInput").value = "";
+        document.getElementById("parserMessage").textContent = "";
+
         analyze();
     });
+
+// ============================================================
+// ANALYZE / OPTIMIZE MODE
+// ============================================================
 
 document.querySelectorAll(".mode-tab").forEach(button => {
     button.addEventListener("click", () => {
@@ -220,9 +394,17 @@ document.querySelectorAll(".mode-tab").forEach(button => {
     });
 });
 
+// ============================================================
+// INITIAL FIELDS
+// ============================================================
+
 addField("count", "int32");
 addField("ratio", "float32");
 addField("enabled", "char");
+
+// ============================================================
+// LOAD C++ WEBASSEMBLY ENGINE
+// ============================================================
 
 createMemoraModule()
     .then(module => {

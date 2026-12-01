@@ -1,0 +1,308 @@
+
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>Memora | Source Scanner</title>
+<style>
+*{box-sizing:border-box}
+body{margin:0;background:#080d18;color:#e5e7eb;font-family:system-ui,sans-serif}
+header{padding:22px 5%;background:#0c1424;border-bottom:1px solid #263247}
+h1{margin:0;font-size:25px}
+header p{color:#94a3b8;margin:6px 0 0}
+main{max-width:1400px;margin:auto;padding:28px 5%}
+.panel{background:#111827;border:1px solid #263247;border-radius:12px;padding:20px;margin-bottom:20px}
+button{padding:11px 17px;border:0;border-radius:8px;background:#2563eb;color:white;font-weight:600;cursor:pointer}
+button:hover{background:#1d4ed8}
+input[type=file]{display:none}
+.metrics{display:grid;grid-template-columns:repeat(4,1fr);gap:14px;margin:20px 0}
+.metric{padding:18px;background:#111827;border:1px solid #263247;border-radius:10px}
+.metric span{display:block;color:#94a3b8;font-size:13px}
+.metric strong{display:block;font-size:25px;margin-top:8px}
+h2{font-size:19px}
+#status{color:#93c5fd;margin-top:14px}
+table{width:100%;border-collapse:collapse;font-size:14px}
+th,td{padding:12px;text-align:left;border-bottom:1px solid #263247;vertical-align:top}
+th{color:#93c5fd}
+td{overflow-wrap:anywhere}
+.table-wrap{overflow-x:auto}
+#findings{max-height:650px;overflow:auto}
+code{color:#fbbf24;white-space:pre-wrap}
+.muted{color:#94a3b8}
+@media(max-width:800px){.metrics{grid-template-columns:repeat(2,1fr)}}
+</style>
+</head>
+<body>
+<header>
+<h1>Memora Source Scanner</h1>
+<p>Project-wide C/C++ source insights</p>
+</header>
+
+<main>
+<section class="panel">
+<h2>Scan a C/C++ project</h2>
+<p class="muted">Choose a project folder. Files are analyzed locally in your browser.</p>
+<button id="selectBtn">Select Project Folder</button>
+<button id="clearBtn" style="background:#334155">Clear</button>
+<input id="folderInput" type="file" webkitdirectory directory multiple>
+<div id="status">No project selected.</div>
+</section>
+
+<section class="metrics">
+<div class="metric"><span>Files Scanned</span><strong id="files">0</strong></div>
+<div class="metric"><span>Lines of Code</span><strong id="lines">0</strong></div>
+<div class="metric"><span>Classes / Structs</span><strong id="types">0</strong></div>
+<div class="metric"><span>Functions</span><strong id="functions">0</strong></div>
+<div class="metric"><span>Pointer Mentions</span><strong id="pointers">0</strong></div>
+<div class="metric"><span>Array Declarations</span><strong id="arrays">0</strong></div>
+<div class="metric"><span>Allocation Calls</span><strong id="allocations">0</strong></div>
+<div class="metric"><span>Include Directives</span><strong id="includes">0</strong></div>
+</section>
+
+<section class="panel">
+<h2>Findings by File</h2>
+<div class="table-wrap">
+<table>
+<thead>
+<tr>
+<th>File</th>
+<th>Lines</th>
+<th>Types</th>
+<th>Functions</th>
+<th>Pointers</th>
+<th>Arrays</th>
+<th>Allocations</th>
+<th>Includes</th>
+</tr>
+</thead>
+<tbody id="results">
+<tr><td colspan="8" class="muted">Select a project folder to scan.</td></tr>
+</tbody>
+</table>
+</div>
+</section>
+
+<section class="panel">
+<h2>Source Findings</h2>
+<p class="muted">Matching lines are shown as review hints, not compiler diagnostics.</p>
+<div id="findings" class="muted">No findings yet.</div>
+</section>
+</main>
+
+<script>
+const input = document.getElementById("folderInput");
+const status = document.getElementById("status");
+const results = document.getElementById("results");
+const findings = document.getElementById("findings");
+
+const extensions = [".c",".h",".cpp",".cc",".cxx",".hpp",".hh",".hxx"];
+
+document.getElementById("selectBtn").onclick = () => input.click();
+input.onchange = () => scanProject([...input.files]);
+document.getElementById("clearBtn").onclick = clearAll;
+
+function isSource(file) {
+    return extensions.some(ext => file.name.toLowerCase().endsWith(ext));
+}
+
+function countMatches(text, regex) {
+    return [...text.matchAll(regex)].length;
+}
+
+function analyzeFile(file, text) {
+    const lines = text.split(/\r\n|\r|\n/);
+
+    // Remove comments and string literals for approximate code matching.
+    const code = text
+        .replace(/\/\*[\s\S]*?\*\//g, " ")
+        .replace(/\/\/.*$/gm, " ")
+        .replace(/"(?:\\.|[^"\\])*"/g, '""')
+        .replace(/'(?:\\.|[^'\\])*'/g, "''");
+
+    const types = countMatches(
+        code,
+        /\b(?:class|struct)\s+[A-Za-z_]\w*/g
+    );
+
+    // Approximate function definitions; excludes common control statements.
+    const functionMatches = [
+        ...code.matchAll(
+            /^\s*(?:[\w:<>,*&\s]+)\s+([A-Za-z_]\w*)\s*\([^;{}]*\)\s*(?:const\s*)?(?:noexcept\s*)?(?:\{|$)/gm
+        )
+    ];
+
+    const ignored = new Set([
+        "if","for","while","switch","catch"
+    ]);
+
+    const functions = functionMatches.filter(
+        match => !ignored.has(match[1])
+    ).length;
+
+    const pointers = countMatches(
+        code,
+        /(?:\*\s*[A-Za-z_]\w*|[A-Za-z_]\w*\s*\*)/g
+    );
+
+    const arrays = countMatches(
+        code,
+        /\b[A-Za-z_]\w*\s+[A-Za-z_]\w*\s*\[[^\]]*\]/g
+    );
+
+    const allocations = countMatches(
+        code,
+        /\b(?:new|delete|malloc|calloc|realloc|free)\b/g
+    );
+
+    const includes = countMatches(
+        text,
+        /^\s*#\s*include\s*[<"]/gm
+    );
+
+    const hints = [];
+
+    lines.forEach((line, index) => {
+        const patterns = [
+            {name:"Allocation", regex:/\b(?:new|delete|malloc|calloc|realloc|free)\b/},
+            {name:"Pointer", regex:/\*|\bnullptr\b/},
+            {name:"Array", regex:/\b[A-Za-z_]\w*\s*\[[^\]]*\]/},
+            {name:"Include", regex:/^\s*#\s*include/}
+        ];
+
+        patterns.forEach(pattern => {
+            if (pattern.regex.test(line)) {
+                hints.push({
+                    line: index + 1,
+                    category: pattern.name,
+                    source: line.trim()
+                });
+            }
+        });
+    });
+
+    return {
+        file,
+        path: file.webkitRelativePath || file.name,
+        lines: lines.length,
+        types,
+        functions,
+        pointers,
+        arrays,
+        allocations,
+        includes,
+        hints
+    };
+}
+
+async function scanProject(files) {
+    const sourceFiles = files.filter(isSource);
+
+    if (!sourceFiles.length) {
+        status.textContent = "No supported C/C++ files found.";
+        return;
+    }
+
+    status.textContent =
+        `Reading ${sourceFiles.length} source/header files...`;
+
+    const analyzed = [];
+
+    for (const file of sourceFiles) {
+        try {
+            const text = await file.text();
+            analyzed.push(analyzeFile(file, text));
+        } catch (error) {
+            console.error("Could not read:", file.name, error);
+        }
+    }
+
+    renderResults(analyzed);
+
+    status.textContent =
+        `Scan complete: ${analyzed.length} files analyzed.`;
+}
+
+function renderResults(items) {
+    const totals = {
+        files: items.length,
+        lines: 0,
+        types: 0,
+        functions: 0,
+        pointers: 0,
+        arrays: 0,
+        allocations: 0,
+        includes: 0
+    };
+
+    results.replaceChildren();
+    findings.replaceChildren();
+
+    items.forEach(item => {
+        totals.lines += item.lines;
+        totals.types += item.types;
+        totals.functions += item.functions;
+        totals.pointers += item.pointers;
+        totals.arrays += item.arrays;
+        totals.allocations += item.allocations;
+        totals.includes += item.includes;
+
+        const row = document.createElement("tr");
+
+        [
+            item.path,
+            item.lines,
+            item.types,
+            item.functions,
+            item.pointers,
+            item.arrays,
+            item.allocations,
+            item.includes
+        ].forEach(value => {
+            const cell = document.createElement("td");
+            cell.textContent = value;
+            row.appendChild(cell);
+        });
+
+        results.appendChild(row);
+
+        item.hints.forEach(hint => {
+            const entry = document.createElement("p");
+            const label = document.createElement("strong");
+            label.textContent =
+                `${item.path}:${hint.line} [${hint.category}] `;
+
+            const code = document.createElement("code");
+            code.textContent = hint.source;
+
+            entry.append(label, code);
+            findings.appendChild(entry);
+        });
+    });
+
+    Object.entries(totals).forEach(([key, value]) => {
+        document.getElementById(key).textContent = value;
+    });
+
+    if (!findings.children.length) {
+        findings.textContent = "No matching source patterns found.";
+    }
+}
+
+function clearAll() {
+    input.value = "";
+    status.textContent = "Project cleared.";
+
+    [
+        "files","lines","types","functions",
+        "pointers","arrays","allocations","includes"
+    ].forEach(id => {
+        document.getElementById(id).textContent = "0";
+    });
+
+    results.replaceChildren();
+    findings.textContent = "No findings yet.";
+}
+</script>
+</body>
+</html>

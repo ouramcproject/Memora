@@ -230,3 +230,29 @@ td {
         padding: 8px 5px;
     }
 }
+
+.parser-panel {
+    margin-bottom: 24px;
+    padding: 20px;
+    border: 1px solid #334155;
+    border-radius: 12px;
+    background: #111827;
+}
+
+.parser-panel textarea {
+    width: 100%;
+    box-sizing: border-box;
+    padding: 12px;
+    margin: 12px 0;
+    color: #e5e7eb;
+    background: #020617;
+    border: 1px solid #475569;
+    border-radius: 8px;
+    font-family: monospace;
+    resize: vertical;
+}
+
+#parserMessage {
+    color: #93c5fd;
+    font-size: 14px;
+}

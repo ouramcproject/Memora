@@ -32,6 +32,28 @@
 
             <label for="structName">Structure name</label>
             <input id="structName" value="Example">
+            
+<section class="parser-panel">
+    <h2>Analyze C/C++ Structure</h2>
+
+    <p>Paste a simple C/C++ struct declaration:</p>
+
+    <textarea
+        id="structInput"
+        rows="6"
+        placeholder="struct Example {
+    char flag;
+    int count;
+    double value;
+};"
+    ></textarea>
+
+    <button id="parseStructBtn" type="button">
+        Parse Structure
+    </button>
+
+    <p id="parserMessage"></p>
+</section>
 
             <div id="fields"></div>
 

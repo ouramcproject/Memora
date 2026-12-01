@@ -1,0 +1,492 @@
+
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Memora | Project Analyzer</title>
+
+    <style>
+        * {
+            box-sizing: border-box;
+        }
+
+        body {
+            margin: 0;
+            font-family: system-ui, sans-serif;
+            background: #080d18;
+            color: #e5e7eb;
+        }
+
+        header {
+            padding: 22px 5%;
+            border-bottom: 1px solid #263247;
+            background: #0c1424;
+        }
+
+        header h1 {
+            margin: 0;
+            font-size: 25px;
+        }
+
+        header p {
+            margin: 6px 0 0;
+            color: #94a3b8;
+        }
+
+        main {
+            max-width: 1400px;
+            margin: auto;
+            padding: 28px 5%;
+        }
+
+        .upload-panel {
+            padding: 24px;
+            border: 1px solid #334155;
+            border-radius: 14px;
+            background: #111b2d;
+        }
+
+        .upload-panel h2 {
+            margin-top: 0;
+        }
+
+        .upload-panel p {
+            color: #94a3b8;
+        }
+
+        .actions {
+            display: flex;
+            flex-wrap: wrap;
+            gap: 12px;
+            margin-top: 18px;
+        }
+
+        button {
+            padding: 11px 17px;
+            border: 0;
+            border-radius: 8px;
+            background: #2563eb;
+            color: white;
+            font-weight: 600;
+            cursor: pointer;
+        }
+
+        button:hover {
+            background: #1d4ed8;
+        }
+
+        button.secondary {
+            background: #334155;
+        }
+
+        button.secondary:hover {
+            background: #475569;
+        }
+
+        input[type="file"] {
+            display: none;
+        }
+
+        .metrics {
+            display: grid;
+            grid-template-columns: repeat(4, 1fr);
+            gap: 15px;
+            margin: 24px 0;
+        }
+
+        .metric {
+            padding: 20px;
+            border: 1px solid #263247;
+            border-radius: 12px;
+            background: #111827;
+        }
+
+        .metric span {
+            display: block;
+            color: #94a3b8;
+            font-size: 13px;
+        }
+
+        .metric strong {
+            display: block;
+            margin-top: 9px;
+            font-size: 25px;
+        }
+
+        .workspace {
+            display: grid;
+            grid-template-columns: 320px 1fr;
+            gap: 18px;
+            min-height: 450px;
+        }
+
+        .panel {
+            overflow: hidden;
+            border: 1px solid #263247;
+            border-radius: 12px;
+            background: #111827;
+        }
+
+        .panel-header {
+            padding: 15px;
+            border-bottom: 1px solid #263247;
+            font-weight: 700;
+        }
+
+        #fileSearch {
+            width: calc(100% - 24px);
+            margin: 12px;
+            padding: 10px;
+            border: 1px solid #334155;
+            border-radius: 7px;
+            background: #080d18;
+            color: #e5e7eb;
+        }
+
+        #fileList {
+            max-height: 600px;
+            overflow-y: auto;
+        }
+
+        .file-item {
+            display: block;
+            width: 100%;
+            padding: 12px 15px;
+            border-radius: 0;
+            border-bottom: 1px solid #1e293b;
+            background: transparent;
+            color: #cbd5e1;
+            text-align: left;
+            font-weight: 400;
+            overflow-wrap: anywhere;
+        }
+
+        .file-item:hover,
+        .file-item.active {
+            background: #1e293b;
+            color: #60a5fa;
+        }
+
+        #sourceViewer {
+            width: 100%;
+            min-height: 450px;
+            padding: 20px;
+            overflow: auto;
+            white-space: pre;
+            font-family: Consolas, monospace;
+            font-size: 13px;
+            line-height: 1.6;
+            color: #cbd5e1;
+        }
+
+        .empty-state {
+            padding: 40px 20px;
+            color: #64748b;
+            text-align: center;
+        }
+
+        #status {
+            margin-top: 15px;
+            color: #93c5fd;
+            font-size: 14px;
+        }
+
+        @media (max-width: 800px) {
+            .metrics {
+                grid-template-columns: repeat(2, 1fr);
+            }
+
+            .workspace {
+                grid-template-columns: 1fr;
+            }
+        }
+    </style>
+</head>
+
+<body>
+<header>
+    <h1>Memora</h1>
+    <p>Memory & Performance Engineering Workbench</p>
+</header>
+
+<main>
+    <section class="upload-panel">
+        <h2>C/C++ Project Workspace</h2>
+
+        <p>
+            Import a project folder or select source files.
+            Files remain in your browser and are not uploaded to a server.
+        </p>
+
+        <div class="actions">
+            <button id="folderButton">
+                Select Project Folder
+            </button>
+
+            <button id="filesButton" class="secondary">
+                Select Source Files
+            </button>
+
+            <button id="clearButton" class="secondary">
+                Clear Project
+            </button>
+        </div>
+
+        <input
+            type="file"
+            id="folderInput"
+            webkitdirectory
+            directory
+            multiple
+        >
+
+        <input
+            type="file"
+            id="filesInput"
+            multiple
+            accept=".c,.h,.cpp,.cc,.cxx,.hpp,.hh,.hxx"
+        >
+
+        <div id="status">
+            No project selected.
+        </div>
+    </section>
+
+    <section class="metrics">
+        <div class="metric">
+            <span>Source Files</span>
+            <strong id="fileCount">0</strong>
+        </div>
+
+        <div class="metric">
+            <span>Total Lines</span>
+            <strong id="lineCount">0</strong>
+        </div>
+
+        <div class="metric">
+            <span>Code Size</span>
+            <strong id="sizeCount">0 KB</strong>
+        </div>
+
+        <div class="metric">
+            <span>File Types</span>
+            <strong id="typeCount">0</strong>
+        </div>
+    </section>
+
+    <section class="workspace">
+        <div class="panel">
+            <div class="panel-header">
+                Project Files
+            </div>
+
+            <input
+                type="search"
+                id="fileSearch"
+                placeholder="Search files..."
+            >
+
+            <div id="fileList">
+                <div class="empty-state">
+                    Select a project folder to begin.
+                </div>
+            </div>
+        </div>
+
+        <div class="panel">
+            <div class="panel-header" id="viewerTitle">
+                Source Viewer
+            </div>
+
+            <pre id="sourceViewer"><div class="empty-state">Select a source file from the project list.</div></pre>
+        </div>
+    </section>
+</main>
+
+<script>
+    const folderInput = document.getElementById("folderInput");
+    const filesInput = document.getElementById("filesInput");
+
+    const fileList = document.getElementById("fileList");
+    const sourceViewer = document.getElementById("sourceViewer");
+    const viewerTitle = document.getElementById("viewerTitle");
+    const status = document.getElementById("status");
+
+    let projectFiles = [];
+    let activeFile = null;
+
+    const supportedExtensions = [
+        ".c",
+        ".h",
+        ".cpp",
+        ".cc",
+        ".cxx",
+        ".hpp",
+        ".hh",
+        ".hxx"
+    ];
+
+    document.getElementById("folderButton")
+        .addEventListener("click", () => folderInput.click());
+
+    document.getElementById("filesButton")
+        .addEventListener("click", () => filesInput.click());
+
+    folderInput.addEventListener("change", event => {
+        loadProject(event.target.files);
+    });
+
+    filesInput.addEventListener("change", event => {
+        loadProject(event.target.files);
+    });
+
+    document.getElementById("clearButton")
+        .addEventListener("click", clearProject);
+
+    document.getElementById("fileSearch")
+        .addEventListener("input", renderFileList);
+
+    function loadProject(fileCollection) {
+        const selectedFiles = [...fileCollection];
+
+        projectFiles = selectedFiles
+            .filter(file => {
+                const name = file.name.toLowerCase();
+
+                return supportedExtensions.some(extension =>
+                    name.endsWith(extension)
+                );
+            })
+            .sort((a, b) =>
+                a.webkitRelativePath.localeCompare(
+                    b.webkitRelativePath || b.name
+                )
+            );
+
+        activeFile = null;
+
+        updateMetrics();
+        renderFileList();
+
+        sourceViewer.textContent =
+            "Select a source file from the project list.";
+
+        viewerTitle.textContent = "Source Viewer";
+
+        status.textContent =
+            `Loaded ${projectFiles.length} C/C++ source and header files.`;
+    }
+
+    function updateMetrics() {
+        const totalSize = projectFiles.reduce(
+            (total, file) => total + file.size,
+            0
+        );
+
+        const extensionSet = new Set(
+            projectFiles.map(file => {
+                const parts = file.name.split(".");
+                return parts.length > 1
+                    ? "." + parts.pop().toLowerCase()
+                    : "unknown";
+            })
+        );
+
+        document.getElementById("fileCount").textContent =
+            projectFiles.length;
+
+        document.getElementById("sizeCount").textContent =
+            (totalSize / 1024).toFixed(1) + " KB";
+
+        document.getElementById("typeCount").textContent =
+            extensionSet.size;
+
+        document.getElementById("lineCount").textContent = "...";
+
+        Promise.all(
+            projectFiles.map(file =>
+                file.text().then(text => {
+                    return text.split(/\r\n|\r|\n/).length;
+                })
+            )
+        ).then(lineCounts => {
+            document.getElementById("lineCount").textContent =
+                lineCounts.reduce((sum, count) => sum + count, 0);
+        });
+    }
+
+    function renderFileList() {
+        const query = document.getElementById("fileSearch")
+            .value.trim().toLowerCase();
+
+        fileList.replaceChildren();
+
+        const filteredFiles = projectFiles.filter(file => {
+            const path = file.webkitRelativePath || file.name;
+            return path.toLowerCase().includes(query);
+        });
+
+        if (filteredFiles.length === 0) {
+            const empty = document.createElement("div");
+            empty.className = "empty-state";
+            empty.textContent = "No matching source files.";
+            fileList.appendChild(empty);
+            return;
+        }
+
+        filteredFiles.forEach(file => {
+            const button = document.createElement("button");
+            button.className = "file-item";
+
+            const path = file.webkitRelativePath || file.name;
+            button.textContent = path;
+
+            if (activeFile === file) {
+                button.classList.add("active");
+            }
+
+            button.addEventListener("click", () => openFile(file));
+
+            fileList.appendChild(button);
+        });
+    }
+
+    function openFile(file) {
+        activeFile = file;
+
+        viewerTitle.textContent =
+            file.webkitRelativePath || file.name;
+
+        sourceViewer.textContent = "Reading file...";
+
+        file.text().then(text => {
+            sourceViewer.textContent = text;
+            renderFileList();
+        }).catch(error => {
+            console.error(error);
+            sourceViewer.textContent =
+                "Could not read this file.";
+        });
+    }
+
+    function clearProject() {
+        projectFiles = [];
+        activeFile = null;
+
+        folderInput.value = "";
+        filesInput.value = "";
+
+        fileList.replaceChildren();
+        sourceViewer.textContent =
+            "Select a source file from the project list.";
+
+        viewerTitle.textContent = "Source Viewer";
+        status.textContent = "Project cleared.";
+
+        updateMetrics();
+        renderFileList();
+    }
+</script>
+</body>
+</html>

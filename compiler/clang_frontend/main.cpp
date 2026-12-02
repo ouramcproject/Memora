@@ -14,8 +14,12 @@
 
 #include <llvm/Support/FormatVariadic.h>
 #include <llvm/Support/JSON.h>
+#include <algorithm>
 #include <unordered_set>
 
+#include <cstdint>
+#include <map>
+#include <set>
 #include <iostream>
 #include <memory>
 #include <string>
@@ -29,6 +33,7 @@ llvm::json::Array Functions;
 llvm::json::Array Variables;
 llvm::json::Array Namespaces;
 llvm::json::Array Inheritance;
+llvm::json::Array TypeDependencies;
 llvm::json::Array Templates;
 llvm::json::Array CompilerConfigurations;
 
@@ -204,7 +209,16 @@ public:
                 declaration->getLocation(), sourceManager
             );
 
-            Inheritance.push_back(std::move(item));
+            llvm::json::Object dependency;
+        dependency["source_type"] =
+            declaration->getQualifiedNameAsString();
+        dependency["target_type"] = base.getType().getAsString();
+        dependency["relationship"] = "inherits";
+        dependency["is_virtual"] = base.isVirtual();
+        dependency["location"] = sourceLocation(declaration->getLocation(), sourceManager);
+        TypeDependencies.push_back(std::move(dependency));
+
+        Inheritance.push_back(std::move(item));
         }
 
         return true;
@@ -276,6 +290,75 @@ public:
             declaration->getLocation(), sourceManager
         );
 
+        // Record composition dependency: Parent contains MemberType.
+        const clang::RecordType* memberRecordType =
+            declaration->getType()->getAs<clang::RecordType>();
+
+        if (memberRecordType) {
+            const clang::RecordDecl* memberRecord =
+                memberRecordType->getDecl();
+
+            if (memberRecord &&
+                !sourceManager.isInSystemHeader(
+                    sourceManager.getExpansionLoc(
+                        memberRecord->getLocation()))) {
+
+                llvm::json::Object dependency;
+                dependency["source_type"] =
+                    declaration->getParent()->getQualifiedNameAsString();
+                dependency["target_type"] =
+                    memberRecord->getQualifiedNameAsString();
+                dependency["relationship"] = "contains";
+
+                dependency["location"] = sourceLocation(declaration->getLocation(), sourceManager);
+
+                TypeDependencies.push_back(std::move(dependency));
+            }
+        }
+
+        // Pointer and reference dependencies between record types.
+        {
+            clang::QualType fieldType = declaration->getType();
+            std::string relationship;
+
+            if (fieldType->isPointerType()) {
+                fieldType = fieldType->getPointeeType();
+                relationship = "points_to";
+            } else if (fieldType->isReferenceType()) {
+                fieldType = fieldType->getPointeeType();
+                relationship = "references";
+            }
+
+            if (!relationship.empty()) {
+                fieldType = fieldType.getCanonicalType();
+
+                if (const clang::RecordType* targetType =
+                        fieldType->getAs<clang::RecordType>()) {
+                    const clang::RecordDecl* target =
+                        targetType->getDecl();
+
+                    if (target &&
+                        !sourceManager.isInSystemHeader(
+                            sourceManager.getExpansionLoc(
+                                target->getLocation()))) {
+                        llvm::json::Object dependency;
+                        dependency["source_type"] =
+                            declaration->getParent()
+                                ->getQualifiedNameAsString();
+                        dependency["target_type"] =
+                            target->getQualifiedNameAsString();
+                        dependency["relationship"] = relationship;
+
+                        dependency["location"] = sourceLocation(declaration->getLocation(), sourceManager);
+
+                        TypeDependencies.push_back(
+                            std::move(dependency)
+                        );
+                    }
+                }
+            }
+        }
+
         Fields.push_back(std::move(item));
         return true;
     }
@@ -330,6 +413,70 @@ public:
         item["location"] = sourceLocation(
             declaration->getLocation(), sourceManager
         );
+
+        // Function-to-type dependency relationships.
+        {
+            const std::string functionName =
+                declaration->getQualifiedNameAsString();
+
+            auto addFunctionTypeDependency =
+                [&](clang::QualType type, const std::string& role) {
+                    if (type.isNull())
+                        return;
+
+                    type = type.getCanonicalType();
+
+                    std::string relationship = role;
+
+                    if (type->isPointerType()) {
+                        type = type->getPointeeType();
+                        relationship += "_pointer_to";
+                    } else if (type->isReferenceType()) {
+                        type = type->getPointeeType();
+                        relationship += "_reference_to";
+                    }
+
+                    type = type.getCanonicalType();
+
+                    const clang::RecordType* recordType =
+                        type->getAs<clang::RecordType>();
+
+                    if (!recordType)
+                        return;
+
+                    const clang::RecordDecl* target =
+                        recordType->getDecl();
+
+                    if (!target ||
+                        sourceManager.isInSystemHeader(
+                            sourceManager.getExpansionLoc(
+                                target->getLocation())))
+                        return;
+
+                    llvm::json::Object dependency;
+                    dependency["source_type"] = functionName;
+                    dependency["target_type"] =
+                        target->getQualifiedNameAsString();
+                    dependency["relationship"] = relationship;
+
+                    dependency["location"] = sourceLocation(declaration->getLocation(), sourceManager);
+
+                    TypeDependencies.push_back(
+                        std::move(dependency)
+                    );
+                };
+
+            addFunctionTypeDependency(
+                declaration->getReturnType(), "returns"
+            );
+
+            for (const clang::ParmVarDecl* parameter :
+                 declaration->parameters()) {
+                addFunctionTypeDependency(
+                    parameter->getType(), "accepts"
+                );
+            }
+        }
 
         Functions.push_back(std::move(item));
         return true;
@@ -563,6 +710,353 @@ int main(int argc, const char** argv) {
 
     int result = tool.run(factory.get());
 
+
+    // Build a unified graph from Clang-discovered records, functions and edges.
+    llvm::json::Array TypeNodes;
+    std::map<std::string, std::string> nodeIds;
+    std::map<std::string, int64_t> relationshipCounts;
+
+    auto makeTypeId = [](const std::string& name) {
+        uint64_t hash = 14695981039346656037ULL;
+
+        for (unsigned char character : name) {
+            hash ^= character;
+            hash *= 1099511628211ULL;
+        }
+
+        return std::string("type_") + std::to_string(hash);
+    };
+
+
+
+
+
+    std::map<std::string, std::set<std::string>> recordSourceFiles;
+    auto addNode = [&](const std::string& name,
+                       const std::string& kind) {
+        if (name.empty() || nodeIds.find(name) != nodeIds.end())
+            return;
+
+        std::string identity = name;
+        llvm::json::Array sourceFiles;
+
+        auto files = recordSourceFiles.find(name);
+        if (files != recordSourceFiles.end()) {
+            for (const auto& file : files->second) {
+                identity += "|" + file;
+                sourceFiles.push_back(file);
+            }
+        }
+
+        std::string id = makeTypeId(identity);
+        nodeIds.emplace(name, id);
+
+        llvm::json::Object node;
+        node["id"] = id;
+        node["name"] = name;
+        node["kind"] = kind;
+        node["source_files"] = std::move(sourceFiles);
+        node["source_file_count"] = static_cast<int64_t>(
+            files == recordSourceFiles.end() ? 0 : files->second.size()
+        );
+
+        TypeNodes.push_back(std::move(node));
+    };
+
+    // Collect declaration source files before generating record identities.
+
+    for (const auto& recordValue : Records) {
+        const auto* record = recordValue.getAsObject();
+        if (!record)
+            continue;
+
+        std::string name;
+
+        if (auto qualified = record->getString("qualified_name"))
+            name = qualified->str();
+        else if (auto simple = record->getString("name"))
+            name = simple->str();
+
+        if (name.empty())
+            continue;
+
+        // Keep records even when source location information is unavailable.
+        recordSourceFiles[name];
+
+        if (const auto* location = record->getObject("location")) {
+            if (auto file = location->getString("file"))
+                recordSourceFiles[name].insert(file->str());
+        }
+    }
+
+    for (const auto& entry : recordSourceFiles)
+        addNode(entry.first, "record");
+
+    // Register functions because function-to-type edges use functions as sources.
+    for (const auto& functionValue : Functions) {
+        const auto* function = functionValue.getAsObject();
+        if (!function)
+            continue;
+
+        std::string name;
+
+        if (auto qualified = function->getString("qualified_name"))
+            name = qualified->str();
+        else if (auto simple = function->getString("name"))
+            name = simple->str();
+
+        addNode(name, "function");
+    }
+
+    int64_t missingSourceNodes = 0;
+    int64_t missingTargetNodes = 0;
+
+    // Attach stable endpoint IDs to every collected dependency edge.
+
+    // Resolve unqualified record names when the match is unambiguous.
+    std::map<std::string, std::string> simpleRecordNames;
+    std::set<std::string> ambiguousRecordNames;
+
+    for (const auto& recordValue : Records) {
+        const auto* record = recordValue.getAsObject();
+        if (!record)
+            continue;
+
+        auto name = record->getString("name");
+        if (!name)
+            continue;
+
+        std::string qualified = name->str();
+        auto separator = qualified.rfind("::");
+
+        if (separator == std::string::npos)
+            continue;
+
+        std::string simple = qualified.substr(separator + 2);
+
+        if (ambiguousRecordNames.count(simple))
+            continue;
+
+        auto existing = simpleRecordNames.find(simple);
+
+        if (existing == simpleRecordNames.end()) {
+            simpleRecordNames.emplace(simple, qualified);
+        } else if (existing->second != qualified) {
+            simpleRecordNames.erase(existing);
+            ambiguousRecordNames.insert(simple);
+        }
+    }
+
+    for (auto& dependencyValue : TypeDependencies) {
+        auto* dependency = dependencyValue.getAsObject();
+        if (!dependency)
+            continue;
+
+        auto target = dependency->getString("target_type");
+        if (!target)
+            continue;
+
+        auto resolved = simpleRecordNames.find(target->str());
+
+        if (resolved != simpleRecordNames.end())
+            (*dependency)["target_type"] = resolved->second;
+    }
+
+    // Remove identical edges discovered through repeated translation units.
+    std::set<std::string> seenDependencyEdges;
+    llvm::json::Array uniqueDependencies;
+
+    for (auto& dependencyValue : TypeDependencies) {
+        auto* dependency = dependencyValue.getAsObject();
+        if (!dependency)
+            continue;
+
+        std::string key;
+
+        auto append = [&](llvm::StringRef value) {
+            key.append(value.data(), value.size());
+            key.push_back('|');
+        };
+
+        if (auto value = dependency->getString("relationship"))
+            append(*value);
+
+        if (auto value = dependency->getString("source_type"))
+            append(*value);
+
+        if (auto value = dependency->getString("target_type"))
+            append(*value);
+
+        if (const auto* location = dependency->getObject("location")) {
+            if (auto file = location->getString("file"))
+                append(*file);
+
+            if (auto line = location->getInteger("line"))
+                key += std::to_string(*line);
+        }
+
+        if (seenDependencyEdges.insert(key).second)
+            uniqueDependencies.push_back(std::move(dependencyValue));
+    }
+
+    TypeDependencies = std::move(uniqueDependencies);
+
+    for (auto& dependencyValue : TypeDependencies) {
+        auto* dependency = dependencyValue.getAsObject();
+        if (!dependency)
+            continue;
+
+        auto source = dependency->getString("source_type");
+        auto target = dependency->getString("target_type");
+        auto relationship = dependency->getString("relationship");
+
+        if (!source || !target)
+            continue;
+
+        const std::string sourceName = source->str();
+        const std::string targetName = target->str();
+
+        if (nodeIds.find(sourceName) == nodeIds.end()) {
+            ++missingSourceNodes;
+            addNode(sourceName, "unresolved");
+        }
+
+        if (nodeIds.find(targetName) == nodeIds.end()) {
+            ++missingTargetNodes;
+            addNode(targetName, "unresolved");
+        }
+
+        (*dependency)["source_type_id"] = nodeIds.at(sourceName);
+        (*dependency)["target_type_id"] = nodeIds.at(targetName);
+
+        if (relationship)
+            ++relationshipCounts[relationship->str()];
+    }
+
+
+    // Calculate graph coupling metrics from the resolved dependency edges.
+    std::map<std::string, int64_t> incomingCounts;
+    std::map<std::string, int64_t> outgoingCounts;
+
+    for (const auto& dependencyValue : TypeDependencies) {
+        const auto* dependency = dependencyValue.getAsObject();
+        if (!dependency)
+            continue;
+
+        auto sourceId = dependency->getString("source_type_id");
+        auto targetId = dependency->getString("target_type_id");
+
+        if (!sourceId || !targetId)
+            continue;
+
+        ++outgoingCounts[sourceId->str()];
+        ++incomingCounts[targetId->str()];
+    }
+
+    struct CoupledNode {
+        std::string id;
+        std::string name;
+        std::string kind;
+        int64_t incoming;
+        int64_t outgoing;
+        int64_t score;
+    };
+
+    std::vector<CoupledNode> rankedNodes;
+    int64_t totalCoupling = 0;
+    int64_t maximumCoupling = 0;
+
+    for (auto& nodeValue : TypeNodes) {
+        auto* node = nodeValue.getAsObject();
+        if (!node)
+            continue;
+
+        auto id = node->getString("id");
+        auto name = node->getString("name");
+        auto kind = node->getString("kind");
+
+        if (!id || !name || !kind)
+            continue;
+
+        const int64_t incoming = incomingCounts[id->str()];
+        const int64_t outgoing = outgoingCounts[id->str()];
+        const int64_t score = incoming + outgoing;
+
+        (*node)["incoming_dependencies"] = incoming;
+        (*node)["outgoing_dependencies"] = outgoing;
+        (*node)["coupling_score"] = score;
+
+        totalCoupling += score;
+        maximumCoupling = std::max(maximumCoupling, score);
+
+        rankedNodes.push_back({
+            id->str(),
+            name->str(),
+            kind->str(),
+            incoming,
+            outgoing,
+            score
+        });
+    }
+
+    // Highest coupling first; alphabetical order breaks ties consistently.
+    std::sort(
+        rankedNodes.begin(),
+        rankedNodes.end(),
+        [](const CoupledNode& left, const CoupledNode& right) {
+            if (left.score != right.score)
+                return left.score > right.score;
+            return left.name < right.name;
+        }
+    );
+
+    llvm::json::Array mostCoupledTypes;
+
+    const size_t rankingLimit =
+        std::min<size_t>(10, rankedNodes.size());
+
+    for (size_t index = 0; index < rankingLimit; ++index) {
+        const auto& entry = rankedNodes[index];
+
+        llvm::json::Object ranked;
+        ranked["rank"] = static_cast<int64_t>(index + 1);
+        ranked["id"] = entry.id;
+        ranked["name"] = entry.name;
+        ranked["kind"] = entry.kind;
+        ranked["incoming_dependencies"] = entry.incoming;
+        ranked["outgoing_dependencies"] = entry.outgoing;
+        ranked["coupling_score"] = entry.score;
+
+        mostCoupledTypes.push_back(std::move(ranked));
+    }
+
+    const double averageCoupling =
+        rankedNodes.empty()
+            ? 0.0
+            : static_cast<double>(totalCoupling) /
+                  static_cast<double>(rankedNodes.size());
+
+    llvm::json::Object relationshipSummary;
+
+    for (const auto& entry : relationshipCounts)
+        relationshipSummary[entry.first] = entry.second;
+
+    llvm::json::Object graphSummary;
+    graphSummary["node_count"] = static_cast<int64_t>(TypeNodes.size());
+    graphSummary["edge_count"] =
+        static_cast<int64_t>(TypeDependencies.size());
+    graphSummary["missing_source_nodes"] = missingSourceNodes;
+    graphSummary["missing_target_nodes"] = missingTargetNodes;
+    graphSummary["integrity_status"] =
+        (missingSourceNodes == 0 && missingTargetNodes == 0)
+            ? "valid"
+            : "incomplete";
+    graphSummary["relationships"] = std::move(relationshipSummary);
+    graphSummary["most_coupled_types"] = std::move(mostCoupledTypes);
+    graphSummary["maximum_coupling_score"] = maximumCoupling;
+    graphSummary["average_coupling_score"] = averageCoupling;
+
+
     llvm::json::Object output;
     output["engine"] = "Memora Clang Frontend";
     output["clang_ast_analysis"] = true;
@@ -571,7 +1065,10 @@ int main(int argc, const char** argv) {
     output["functions"] = std::move(Functions);
     output["variables"] = std::move(Variables);
     output["namespaces"] = std::move(Namespaces);
-    output["inheritance"] = std::move(Inheritance);
+    output["type_nodes"] = std::move(TypeNodes);
+    output["type_dependencies"] = std::move(TypeDependencies);
+    output["dependency_graph"] = std::move(graphSummary);
+output["inheritance"] = std::move(Inheritance);
     output["templates"] = std::move(Templates);
     output["compiler_configurations"] = std::move(CompilerConfigurations);
 

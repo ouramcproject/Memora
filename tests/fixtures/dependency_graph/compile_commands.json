@@ -1,0 +1,26 @@
+[
+  {
+    "directory": "/home/mithun/Memora/tests/fixtures/dependency_graph",
+    "file": "/home/mithun/Memora/tests/fixtures/dependency_graph/graph_types.cpp",
+    "arguments": [
+      "clang++",
+      "-std=c++20",
+      "-I",
+      "/home/mithun/Memora/tests/fixtures/dependency_graph",
+      "-c",
+      "/home/mithun/Memora/tests/fixtures/dependency_graph/graph_types.cpp"
+    ]
+  },
+  {
+    "directory": "/home/mithun/Memora/tests/fixtures/dependency_graph",
+    "file": "/home/mithun/Memora/tests/fixtures/dependency_graph/graph_main.cpp",
+    "arguments": [
+      "clang++",
+      "-std=c++20",
+      "-I",
+      "/home/mithun/Memora/tests/fixtures/dependency_graph",
+      "-c",
+      "/home/mithun/Memora/tests/fixtures/dependency_graph/graph_main.cpp"
+    ]
+  }
+]

@@ -131,3 +131,9 @@ if(NOT EMSCRIPTEN)
     )
 
 endif()
+
+
+add_test(
+    NAME MemoraDependencyGraphTests
+    COMMAND ${Python3_EXECUTABLE} ${CMAKE_SOURCE_DIR}/tests/test_dependency_graph.py
+)

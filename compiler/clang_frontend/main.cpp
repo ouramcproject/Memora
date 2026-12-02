@@ -103,11 +103,18 @@ public:
         item["name"] = declaration->getQualifiedNameAsString();
         item["kind"] = kind;
 
+        // Layout metadata for frontend consumers.
+        item["layout_status"] = "unavailable";
+        item["layout_target_specific"] = false;
+
         // Dependent template records have no concrete layout yet.
         if (declaration->isCompleteDefinition() &&
             !declaration->getTypeForDecl()->isDependentType()) {
             const clang::ASTRecordLayout& recordLayout =
                 context.getASTRecordLayout(declaration);
+
+            item["layout_status"] = "available";
+            item["layout_target_specific"] = true;
 
             item["size_bytes"] = static_cast<int64_t>(
                 recordLayout.getSize().getQuantity()

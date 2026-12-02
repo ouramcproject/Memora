@@ -50,6 +50,31 @@ assert student_fields["id"]["offset_bytes"] == 0
 assert student_fields["grade"]["offset_bytes"] == 4
 assert student_fields["marks"]["offset_bytes"] == 8
 
+# A3: compiler-derived bit-field layout
+bitflags_record = next(
+    item for item in data["records"] if item["name"] == "BitFlags"
+)
+
+assert bitflags_record["size_bytes"] == 4
+assert bitflags_record["alignment_bytes"] == 4
+
+bitflags_fields = {
+    item["name"]: item
+    for item in data["fields"]
+    if item["parent"] == "BitFlags"
+}
+
+assert bitflags_fields["ready"]["is_bitfield"] is True
+assert bitflags_fields["ready"]["bit_width"] == 1
+assert bitflags_fields["ready"]["offset_bits"] == 0
+
+assert bitflags_fields["mode"]["is_bitfield"] is True
+assert bitflags_fields["mode"]["bit_width"] == 3
+assert bitflags_fields["mode"]["offset_bits"] == 1
+
+assert bitflags_fields["marker"]["is_bitfield"] is False
+assert bitflags_fields["marker"]["offset_bytes"] == 1
+
 assert {"id", "grade", "marks", "power"} <= fields
 
 assert {"Engine::start", "calculate", "main"} <= functions

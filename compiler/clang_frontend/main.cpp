@@ -4,6 +4,7 @@
 #include <clang/AST/DeclTemplate.h>
 #include <clang/AST/RecursiveASTVisitor.h>
 #include <clang/Basic/SourceManager.h>
+#include <clang/Basic/LangStandard.h>
 #include <clang/Frontend/CompilerInstance.h>
 #include <clang/Frontend/FrontendActions.h>
 #include <clang/Tooling/Tooling.h>
@@ -28,6 +29,7 @@ llvm::json::Array Variables;
 llvm::json::Array Namespaces;
 llvm::json::Array Inheritance;
 llvm::json::Array Templates;
+llvm::json::Array CompilerConfigurations;
 
 std::unordered_set<std::string> SeenRecords;
 std::unordered_set<std::string> SeenFields;
@@ -377,6 +379,26 @@ public:
         clang::CompilerInstance& compiler,
         llvm::StringRef inputFile) override {
 
+        llvm::json::Object configuration;
+        configuration["source"] = inputFile.str();
+
+        const auto& languageOptions = compiler.getLangOpts();
+        const auto& target = compiler.getTarget();
+
+        configuration["language_standard"] =
+            clang::LangStandard::getLangStandardForKind(
+                languageOptions.LangStd
+            ).getName();
+
+        configuration["is_cpp"] = languageOptions.CPlusPlus;
+        configuration["target_triple"] = target.getTriple().str();
+        configuration["pointer_width_bits"] =
+            static_cast<int64_t>(target.getPointerWidth(clang::LangAS::Default));
+
+        CompilerConfigurations.push_back(
+            std::move(configuration)
+        );
+
         return std::make_unique<MemoraConsumer>(
             compiler.getASTContext()
         );
@@ -466,6 +488,7 @@ int main(int argc, const char** argv) {
     output["namespaces"] = std::move(Namespaces);
     output["inheritance"] = std::move(Inheritance);
     output["templates"] = std::move(Templates);
+    output["compiler_configurations"] = std::move(CompilerConfigurations);
 
     llvm::outs() << llvm::formatv(
         "{0:2}\n",

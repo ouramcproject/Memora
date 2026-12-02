@@ -29,8 +29,22 @@ def run_analyzer(arguments):
         sys.exit(1)
 
 
+def assert_compiler_configuration(data):
+    configurations = data.get("compiler_configurations", [])
+
+    assert len(configurations) == 1, configurations
+
+    configuration = configurations[0]
+
+    assert configuration["language_standard"] == "c++17"
+    assert configuration["is_cpp"]
+    assert configuration["target_triple"]
+    assert configuration["pointer_width_bits"] > 0
+
+
 # Without the compilation database, the fallback branch should be active.
 default_data = run_analyzer([])
+assert_compiler_configuration(default_data)
 default_functions = [
     item["name"] for item in default_data["functions"]
 ]
@@ -63,6 +77,8 @@ with tempfile.TemporaryDirectory(prefix="memora-compdb-") as temp_dir:
         "--compdb",
         str(database_dir)
     ])
+
+    assert_compiler_configuration(configured_data)
 
 configured_functions = [
     item["name"] for item in configured_data["functions"]

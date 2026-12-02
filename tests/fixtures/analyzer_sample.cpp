@@ -7,6 +7,13 @@ struct Student {
     double marks;
 };
 
+// A3: bit-field layout test
+struct BitFlags {
+    unsigned int ready : 1;
+    unsigned int mode : 3;
+    char marker;
+};
+
 class Engine {
 public:
     int power;

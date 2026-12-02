@@ -162,12 +162,37 @@ public:
             return true;
         }
 
+        const bool hasConcreteLayout =
+            declaration->isCompleteDefinition() &&
+            !declaration->getTypeForDecl()->isDependentType();
+
+        const clang::ASTRecordLayout* recordLayout = nullptr;
+
+        if (hasConcreteLayout) {
+            recordLayout = &context.getASTRecordLayout(declaration);
+        }
+
         for (const auto& base : declaration->bases()) {
             llvm::json::Object item;
             item["derived_class"] =
                 declaration->getQualifiedNameAsString();
             item["base_class"] = base.getType().getAsString();
             item["is_virtual"] = base.isVirtual();
+
+            // Ordinary base-subobject offsets come from Clang's ABI layout.
+            if (recordLayout && !base.isVirtual()) {
+                const clang::CXXRecordDecl* baseDeclaration =
+                    base.getType()->getAsCXXRecordDecl();
+
+                if (baseDeclaration) {
+                    const auto offset =
+                        recordLayout->getBaseClassOffset(baseDeclaration);
+
+                    item["base_offset_bytes"] =
+                        static_cast<int64_t>(offset.getQuantity());
+                }
+            }
+
             item["location"] = sourceLocation(
                 declaration->getLocation(), sourceManager
             );

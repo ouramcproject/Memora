@@ -122,4 +122,12 @@ if(NOT EMSCRIPTEN)
             ${CMAKE_SOURCE_DIR}/tests/fixtures/multifile/module_b.cpp
     )
 
+    add_test(
+        NAME MemoraClangCompilerFlagsTests
+        COMMAND ${Python3_EXECUTABLE}
+            ${CMAKE_SOURCE_DIR}/tests/test_clang_compiler_flags.py
+            $<TARGET_FILE:memora_analyze>
+            ${CMAKE_SOURCE_DIR}/tests/fixtures/compiler_flags.cpp
+    )
+
 endif()

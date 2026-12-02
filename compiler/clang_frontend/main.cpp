@@ -3,6 +3,7 @@
 #include <clang/AST/DeclCXX.h>
 #include <clang/AST/DeclTemplate.h>
 #include <clang/AST/RecursiveASTVisitor.h>
+#include <clang/AST/RecordLayout.h>
 #include <clang/Basic/SourceManager.h>
 #include <clang/Basic/LangStandard.h>
 #include <clang/Frontend/CompilerInstance.h>
@@ -101,6 +102,21 @@ public:
         llvm::json::Object item;
         item["name"] = declaration->getQualifiedNameAsString();
         item["kind"] = kind;
+
+        // Dependent template records have no concrete layout yet.
+        if (declaration->isCompleteDefinition() &&
+            !declaration->getTypeForDecl()->isDependentType()) {
+            const clang::ASTRecordLayout& recordLayout =
+                context.getASTRecordLayout(declaration);
+
+            item["size_bytes"] = static_cast<int64_t>(
+                recordLayout.getSize().getQuantity()
+            );
+            item["alignment_bytes"] = static_cast<int64_t>(
+                recordLayout.getAlignment().getQuantity()
+            );
+        }
+
         item["location"] = sourceLocation(
             declaration->getLocation(), sourceManager
         );
@@ -187,6 +203,43 @@ public:
             declaration->getParent()->getQualifiedNameAsString();
         item["is_pointer"] = type->isPointerType();
         item["is_reference"] = type->isReferenceType();
+
+        const auto* parentRecord =
+            llvm::dyn_cast<clang::RecordDecl>(
+                declaration->getParent()
+            );
+
+        if (parentRecord && parentRecord->isCompleteDefinition() &&
+            !parentRecord->getTypeForDecl()->isDependentType()) {
+            const clang::ASTRecordLayout& recordLayout =
+                context.getASTRecordLayout(parentRecord);
+
+            unsigned fieldIndex = 0;
+
+            for (const auto* parentField : parentRecord->fields()) {
+                if (parentField == declaration) {
+                    break;
+                }
+                ++fieldIndex;
+            }
+
+            const uint64_t offsetBits =
+                recordLayout.getFieldOffset(fieldIndex);
+
+            item["offset_bits"] = static_cast<int64_t>(offsetBits);
+            item["is_bitfield"] = declaration->isBitField();
+
+            if (declaration->isBitField()) {
+                item["bit_width"] = static_cast<int64_t>(
+                    declaration->getBitWidthValue(context)
+                );
+            } else {
+                item["offset_bytes"] = static_cast<int64_t>(
+                    offsetBits / 8
+                );
+            }
+        }
+
         item["location"] = sourceLocation(
             declaration->getLocation(), sourceManager
         );

@@ -33,6 +33,23 @@ variables = {item["name"]: item for item in data["variables"]}
 assert records["Student"] == "struct"
 assert records["Engine"] == "class"
 
+student_record = next(
+    item for item in data["records"] if item["name"] == "Student"
+)
+
+assert student_record["size_bytes"] == 16
+assert student_record["alignment_bytes"] == 8
+
+student_fields = {
+    item["name"]: item
+    for item in data["fields"]
+    if item["parent"] == "Student"
+}
+
+assert student_fields["id"]["offset_bytes"] == 0
+assert student_fields["grade"]["offset_bytes"] == 4
+assert student_fields["marks"]["offset_bytes"] == 8
+
 assert {"id", "grade", "marks", "power"} <= fields
 
 assert {"Engine::start", "calculate", "main"} <= functions

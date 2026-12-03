@@ -15,12 +15,14 @@
 #include <llvm/Support/FormatVariadic.h>
 #include <llvm/Support/JSON.h>
 #include <algorithm>
+#include <functional>
 #include <unordered_set>
 
 #include <cstdint>
 #include <map>
 #include <set>
 #include <iostream>
+#include <fstream>
 #include <memory>
 #include <string>
 #include <vector>
@@ -643,6 +645,14 @@ int main(int argc, const char** argv) {
 
     std::string compdbDirectory;
     std::vector<std::string> sourceFiles;
+    std::string graphJsonOutput;
+    std::string graphDotOutput;
+    std::string graphNamespace;
+    std::string graphRelationship;
+    std::string graphQueryName;
+    std::string graphRoot;
+    int graphDepth = -1;
+    std::string graphDirection = "both";
 
     for (int i = 1; i < argc; ++i) {
         std::string argument = argv[i];
@@ -652,7 +662,12 @@ int main(int argc, const char** argv) {
                 << "Usage:\n"
                 << "  memora_analyze <source.cpp> [more.cpp ...]\n"
                 << "  memora_analyze --compdb <build-dir> "
-                   "<source.cpp> [more.cpp ...]\n";
+                   "<source.cpp> [more.cpp ...]\n"
+                << "  --graph-query <qualified-name>\n"
+                << "  --graph-relationship <inherits|contains|points_to|references|all>\n"
+                << "  --graph-root <qualified-name>\n"
+                << "  --graph-depth <number>\n"
+                << "  --graph-direction <incoming|outgoing|both>\n";
             return 0;
         }
 
@@ -666,7 +681,145 @@ int main(int argc, const char** argv) {
             continue;
         }
 
+
+        if (argument == "--graph-json-out") {
+            if (i + 1 >= argc || !graphJsonOutput.empty()) {
+                std::cerr << "Error: --graph-json-out requires one output file.\n";
+                return 1;
+            }
+            graphJsonOutput = argv[++i];
+            continue;
+        }
+
+        if (argument == "--graph-dot-out") {
+            if (i + 1 >= argc || !graphDotOutput.empty()) {
+                std::cerr << "Error: --graph-dot-out requires one output file.\n";
+                return 1;
+            }
+            graphDotOutput = argv[++i];
+            continue;
+        }
+
+        if (argument == "--graph-query") {
+            if (i + 1 >= argc || !graphQueryName.empty()) {
+                std::cerr << "Error: --graph-query requires one qualified type name.\\n";
+                return 1;
+            }
+            graphQueryName = argv[++i];
+            continue;
+        }
+
+        if (argument == "--graph-relationship") {
+            if (i + 1 >= argc || !graphRelationship.empty()) {
+                std::cerr
+                    << "Error: --graph-relationship requires one relationship name.\n";
+                return 1;
+            }
+
+            graphRelationship = argv[++i];
+
+            if (graphRelationship != "inherits" &&
+                graphRelationship != "contains" &&
+                graphRelationship != "points_to" &&
+                graphRelationship != "references" &&
+                graphRelationship != "all") {
+                std::cerr
+                    << "Error: unsupported graph relationship: "
+                    << graphRelationship << "\n";
+                return 1;
+            }
+
+            continue;
+        }
+
+        if (argument == "--graph-root") {
+            if (i + 1 >= argc || !graphRoot.empty()) {
+                std::cerr << "Error: --graph-root requires one qualified name.\n";
+                return 1;
+            }
+            graphRoot = argv[++i];
+            continue;
+        }
+
+        if (argument == "--graph-depth") {
+            if (i + 1 >= argc || graphDepth != -1) {
+                std::cerr << "Error: --graph-depth requires one non-negative integer.\n";
+                return 1;
+            }
+
+            const std::string value = argv[++i];
+            try {
+                size_t consumed = 0;
+                int parsed = std::stoi(value, &consumed);
+                if (consumed != value.size() || parsed < 0)
+                    throw std::invalid_argument("invalid depth");
+                graphDepth = parsed;
+            } catch (const std::exception&) {
+                std::cerr << "Error: graph depth must be a non-negative integer.\n";
+                return 1;
+            }
+            continue;
+        }
+
+        if (argument == "--graph-direction") {
+            if (i + 1 >= argc || graphDirection != "both") {
+                std::cerr << "Error: --graph-direction requires one direction.\n";
+                return 1;
+            }
+
+            graphDirection = argv[++i];
+            if (graphDirection != "incoming" &&
+                graphDirection != "outgoing" &&
+                graphDirection != "both") {
+                std::cerr << "Error: unsupported graph direction: "
+                          << graphDirection << "\n";
+                return 1;
+            }
+            continue;
+        }
+
+        if (argument == "--graph-namespace") {
+            if (i + 1 >= argc || !graphNamespace.empty()) {
+                std::cerr << "Error: --graph-namespace requires one namespace name.\n";
+                return 1;
+            }
+            graphNamespace = argv[++i];
+            continue;
+        }
+
         sourceFiles.push_back(argument);
+    }
+
+    if (!graphRelationship.empty() &&
+        graphJsonOutput.empty() && graphDotOutput.empty()) {
+        std::cerr
+            << "Error: --graph-relationship requires --graph-json-out "
+               "or --graph-dot-out.\n";
+        return 1;
+    }
+
+    if (!graphNamespace.empty() &&
+        graphJsonOutput.empty() && graphDotOutput.empty()) {
+        std::cerr
+            << "Error: --graph-namespace requires --graph-json-out "
+               "or --graph-dot-out.\\n";
+        return 1;
+    }
+
+    if ((!graphRoot.empty() || graphDepth != -1 ||
+         graphDirection != "both") &&
+        graphJsonOutput.empty() && graphDotOutput.empty()) {
+        std::cerr
+            << "Error: graph root, depth, and direction options require "
+               "--graph-json-out or --graph-dot-out.\n";
+        return 1;
+    }
+
+    if (graphRoot.empty() &&
+        (graphDepth != -1 || graphDirection != "both")) {
+        std::cerr
+            << "Error: --graph-depth and --graph-direction require --graph-root.\n";
+        return 1;
     }
 
     if (sourceFiles.empty()) {
@@ -1036,6 +1189,316 @@ int main(int argc, const char** argv) {
             : static_cast<double>(totalCoupling) /
                   static_cast<double>(rankedNodes.size());
 
+
+    // Detect circular dependencies between record types using Tarjan's SCC algorithm.
+    std::map<std::string, std::string> recordNamesById;
+    std::map<std::string, std::set<std::string>> recordAdjacency;
+
+    for (const auto& nodeValue : TypeNodes) {
+        const auto* node = nodeValue.getAsObject();
+        if (!node)
+            continue;
+
+        auto id = node->getString("id");
+        auto name = node->getString("name");
+        auto kind = node->getString("kind");
+
+        if (id && name && kind && *kind == "record") {
+            recordNamesById[id->str()] = name->str();
+            recordAdjacency[id->str()];
+        }
+    }
+
+    for (const auto& dependencyValue : TypeDependencies) {
+        const auto* dependency = dependencyValue.getAsObject();
+        if (!dependency)
+            continue;
+
+        auto sourceId = dependency->getString("source_type_id");
+        auto targetId = dependency->getString("target_type_id");
+
+        if (!sourceId || !targetId)
+            continue;
+
+        if (recordNamesById.count(sourceId->str()) &&
+            recordNamesById.count(targetId->str())) {
+            recordAdjacency[sourceId->str()].insert(targetId->str());
+        }
+    }
+
+    std::map<std::string, int64_t> discoveryIndex;
+    std::map<std::string, int64_t> lowLink;
+    std::set<std::string> onStack;
+    std::vector<std::string> tarjanStack;
+    std::vector<std::vector<std::string>> circularComponents;
+
+    int64_t nextDiscoveryIndex = 0;
+
+    std::function<void(const std::string&)> strongConnect;
+
+    strongConnect = [&](const std::string& nodeId) {
+        discoveryIndex[nodeId] = nextDiscoveryIndex;
+        lowLink[nodeId] = nextDiscoveryIndex;
+        ++nextDiscoveryIndex;
+
+        tarjanStack.push_back(nodeId);
+        onStack.insert(nodeId);
+
+        for (const auto& neighbor : recordAdjacency[nodeId]) {
+            if (!discoveryIndex.count(neighbor)) {
+                strongConnect(neighbor);
+                lowLink[nodeId] = std::min(
+                    lowLink[nodeId], lowLink[neighbor]
+                );
+            } else if (onStack.count(neighbor)) {
+                lowLink[nodeId] = std::min(
+                    lowLink[nodeId], discoveryIndex[neighbor]
+                );
+            }
+        }
+
+        if (lowLink[nodeId] != discoveryIndex[nodeId])
+            return;
+
+        std::vector<std::string> component;
+
+        while (!tarjanStack.empty()) {
+            std::string member = tarjanStack.back();
+            tarjanStack.pop_back();
+            onStack.erase(member);
+            component.push_back(member);
+
+            if (member == nodeId)
+                break;
+        }
+
+        const bool selfLoop =
+            component.size() == 1 &&
+            recordAdjacency[nodeId].count(nodeId) != 0;
+
+        if (component.size() > 1 || selfLoop) {
+            std::sort(component.begin(), component.end());
+            circularComponents.push_back(std::move(component));
+        }
+    };
+
+    for (const auto& entry : recordNamesById) {
+        if (!discoveryIndex.count(entry.first))
+            strongConnect(entry.first);
+    }
+
+    // Stable ordering makes reports and regression tests reproducible.
+    std::sort(
+        circularComponents.begin(),
+        circularComponents.end(),
+        [](const auto& left, const auto& right) {
+            return left.front() < right.front();
+        }
+    );
+
+    llvm::json::Array circularDependencies;
+
+    for (size_t index = 0; index < circularComponents.size(); ++index) {
+        llvm::json::Object cycle;
+        llvm::json::Array members;
+
+        cycle["cycle_id"] =
+            std::string("cycle_") + std::to_string(index + 1);
+
+        for (const auto& memberId : circularComponents[index]) {
+            llvm::json::Object member;
+            member["id"] = memberId;
+            member["name"] = recordNamesById.at(memberId);
+            members.push_back(std::move(member));
+        }
+
+        cycle["member_count"] =
+            static_cast<int64_t>(circularComponents[index].size());
+        cycle["members"] = std::move(members);
+
+        circularDependencies.push_back(std::move(cycle));
+    }
+
+
+    // Dependency impact analysis: calculate all reachable dependencies
+    // and dependents for every node in the unified graph.
+    std::map<std::string, std::string> impactNodeNames;
+    std::map<std::string, std::string> impactNodeKinds;
+    std::map<std::string, std::set<std::string>> impactOutgoing;
+    std::map<std::string, std::set<std::string>> impactIncoming;
+
+    for (const auto& nodeValue : TypeNodes) {
+        const auto* node = nodeValue.getAsObject();
+        if (!node)
+            continue;
+
+        auto id = node->getString("id");
+        auto name = node->getString("name");
+        auto kind = node->getString("kind");
+
+        if (!id || !name || !kind)
+            continue;
+
+        impactNodeNames[id->str()] = name->str();
+        impactNodeKinds[id->str()] = kind->str();
+
+        impactOutgoing[id->str()];
+        impactIncoming[id->str()];
+    }
+
+    for (const auto& dependencyValue : TypeDependencies) {
+        const auto* dependency = dependencyValue.getAsObject();
+        if (!dependency)
+            continue;
+
+        auto sourceId = dependency->getString("source_type_id");
+        auto targetId = dependency->getString("target_type_id");
+
+        if (!sourceId || !targetId)
+            continue;
+
+        if (!impactNodeNames.count(sourceId->str()) ||
+            !impactNodeNames.count(targetId->str()))
+            continue;
+
+        impactOutgoing[sourceId->str()].insert(targetId->str());
+        impactIncoming[targetId->str()].insert(sourceId->str());
+    }
+
+    auto findReachableNodes = [](
+        const std::string& start,
+        const std::map<std::string, std::set<std::string>>& adjacency) {
+
+        std::set<std::string> visited;
+        std::vector<std::string> pending;
+
+        visited.insert(start);
+        pending.push_back(start);
+
+        while (!pending.empty()) {
+            const std::string current = pending.back();
+            pending.pop_back();
+
+            auto neighbors = adjacency.find(current);
+            if (neighbors == adjacency.end())
+                continue;
+
+            for (const auto& neighbor : neighbors->second) {
+                if (visited.insert(neighbor).second)
+                    pending.push_back(neighbor);
+            }
+        }
+
+        // The starting node is not its own dependent or dependency.
+        visited.erase(start);
+        return visited;
+    };
+
+    struct ImpactedNode {
+        std::string id;
+        std::string name;
+        std::string kind;
+        int64_t directDependents;
+        int64_t transitiveDependents;
+        int64_t transitiveDependencies;
+    };
+
+    std::vector<ImpactedNode> impactRanking;
+
+    int64_t maximumImpact = 0;
+    int64_t totalImpact = 0;
+
+    for (auto& nodeValue : TypeNodes) {
+        auto* node = nodeValue.getAsObject();
+        if (!node)
+            continue;
+
+        auto id = node->getString("id");
+        auto name = node->getString("name");
+        auto kind = node->getString("kind");
+
+        if (!id || !name || !kind)
+            continue;
+
+        const std::string nodeId = id->str();
+
+        const auto dependents =
+            findReachableNodes(nodeId, impactIncoming);
+
+        const auto dependencies =
+            findReachableNodes(nodeId, impactOutgoing);
+
+        const int64_t directDependents =
+            static_cast<int64_t>(impactIncoming[nodeId].size());
+
+        const int64_t transitiveDependentCount =
+            static_cast<int64_t>(dependents.size());
+
+        const int64_t transitiveDependencyCount =
+            static_cast<int64_t>(dependencies.size());
+
+        (*node)["direct_dependents"] = directDependents;
+        (*node)["transitive_dependents"] = transitiveDependentCount;
+        (*node)["transitive_dependencies"] = transitiveDependencyCount;
+
+        // Impact score measures the number of other graph nodes
+        // reachable by following reverse dependency relationships.
+        (*node)["change_impact_score"] = transitiveDependentCount;
+
+        maximumImpact = std::max(
+            maximumImpact, transitiveDependentCount
+        );
+        totalImpact += transitiveDependentCount;
+
+        impactRanking.push_back({
+            nodeId,
+            name->str(),
+            kind->str(),
+            directDependents,
+            transitiveDependentCount,
+            transitiveDependencyCount
+        });
+    }
+
+    std::sort(
+        impactRanking.begin(),
+        impactRanking.end(),
+        [](const ImpactedNode& left, const ImpactedNode& right) {
+            if (left.transitiveDependents != right.transitiveDependents)
+                return left.transitiveDependents >
+                       right.transitiveDependents;
+
+            return left.name < right.name;
+        }
+    );
+
+    llvm::json::Array mostImpactedTypes;
+
+    const size_t impactLimit =
+        std::min<size_t>(10, impactRanking.size());
+
+    for (size_t index = 0; index < impactLimit; ++index) {
+        const auto& entry = impactRanking[index];
+
+        llvm::json::Object item;
+        item["rank"] = static_cast<int64_t>(index + 1);
+        item["id"] = entry.id;
+        item["name"] = entry.name;
+        item["kind"] = entry.kind;
+        item["direct_dependents"] = entry.directDependents;
+        item["transitive_dependents"] = entry.transitiveDependents;
+        item["transitive_dependencies"] = entry.transitiveDependencies;
+        item["change_impact_score"] = entry.transitiveDependents;
+
+        mostImpactedTypes.push_back(std::move(item));
+    }
+
+    const double averageImpact =
+        impactRanking.empty()
+            ? 0.0
+            : static_cast<double>(totalImpact) /
+                  static_cast<double>(impactRanking.size());
+
     llvm::json::Object relationshipSummary;
 
     for (const auto& entry : relationshipCounts)
@@ -1053,9 +1516,572 @@ int main(int argc, const char** argv) {
             : "incomplete";
     graphSummary["relationships"] = std::move(relationshipSummary);
     graphSummary["most_coupled_types"] = std::move(mostCoupledTypes);
+    graphSummary["circular_dependency_count"] =
+        static_cast<int64_t>(circularDependencies.size());
+    graphSummary["circular_dependencies"] =
+        std::move(circularDependencies);
+    graphSummary["most_impacted_types"] = std::move(mostImpactedTypes);
+    graphSummary["maximum_change_impact_score"] = maximumImpact;
+    graphSummary["average_change_impact_score"] = averageImpact;
     graphSummary["maximum_coupling_score"] = maximumCoupling;
     graphSummary["average_coupling_score"] = averageCoupling;
 
+
+
+    // Namespace-aware selection for standalone architecture exports.
+    // An empty namespace means export the complete graph.
+    auto matchesGraphNamespace = [&](const std::string& name) {
+        if (graphNamespace.empty())
+            return true;
+
+        if (name == graphNamespace)
+            return true;
+
+        const std::string prefix = graphNamespace + "::";
+        return name.compare(0, prefix.size(), prefix) == 0;
+    };
+
+    std::set<std::string> exportedNodeIds;
+
+    for (const auto& nodeValue : TypeNodes) {
+        const auto* node = nodeValue.getAsObject();
+        if (!node)
+            continue;
+
+        auto id = node->getString("id");
+        auto name = node->getString("name");
+
+        if (id && name && matchesGraphNamespace(name->str()))
+            exportedNodeIds.insert(id->str());
+    }
+
+    // Root-based, depth-limited architecture graph traversal.
+    // Traversal uses the selected relationship filter and namespace.
+    if (!graphRoot.empty()) {
+        std::string rootId;
+
+        for (const auto& entry : impactNodeNames) {
+            if (entry.second == graphRoot) {
+                rootId = entry.first;
+                break;
+            }
+        }
+
+        if (rootId.empty()) {
+            std::cerr << "Error: graph root type not found: "
+                      << graphRoot << "\n";
+            return 1;
+        }
+
+        if (!matchesGraphNamespace(graphRoot)) {
+            std::cerr
+                << "Error: graph root is outside the selected namespace: "
+                << graphRoot << "\n";
+            return 1;
+        }
+
+        std::map<std::string, std::set<std::string>> traversalAdjacency;
+
+        for (const auto& entry : impactNodeNames) {
+            if (matchesGraphNamespace(entry.second))
+                traversalAdjacency[entry.first];
+        }
+
+        for (const auto& edgeValue : TypeDependencies) {
+            const auto* edge = edgeValue.getAsObject();
+            if (!edge)
+                continue;
+
+            auto sourceId = edge->getString("source_type_id");
+            auto targetId = edge->getString("target_type_id");
+            auto relationship = edge->getString("relationship");
+
+            if (!sourceId || !targetId || !relationship)
+                continue;
+
+            if (!traversalAdjacency.count(sourceId->str()) ||
+                !traversalAdjacency.count(targetId->str()))
+                continue;
+
+            if (!graphRelationship.empty() &&
+                graphRelationship != "all" &&
+                relationship->str() != graphRelationship)
+                continue;
+
+            if (graphDirection == "outgoing" ||
+                graphDirection == "both") {
+                traversalAdjacency[sourceId->str()].insert(targetId->str());
+            }
+
+            if (graphDirection == "incoming" ||
+                graphDirection == "both") {
+                traversalAdjacency[targetId->str()].insert(sourceId->str());
+            }
+        }
+
+        std::map<std::string, int> distances;
+        std::vector<std::string> pending;
+
+        distances[rootId] = 0;
+        pending.push_back(rootId);
+
+        size_t cursor = 0;
+        while (cursor < pending.size()) {
+            const std::string current = pending[cursor++];
+            const int currentDepth = distances.at(current);
+
+            if (graphDepth >= 0 && currentDepth >= graphDepth)
+                continue;
+
+            for (const auto& neighbor : traversalAdjacency[current]) {
+                if (distances.count(neighbor))
+                    continue;
+
+                distances[neighbor] = currentDepth + 1;
+                pending.push_back(neighbor);
+            }
+        }
+
+        std::set<std::string> rootNodeIds;
+        for (const auto& entry : distances)
+            rootNodeIds.insert(entry.first);
+
+        for (auto it = exportedNodeIds.begin();
+             it != exportedNodeIds.end();) {
+            if (!rootNodeIds.count(*it))
+                it = exportedNodeIds.erase(it);
+            else
+                ++it;
+        }
+
+        if (!exportedNodeIds.count(rootId)) {
+            std::cerr << "Error: graph root was excluded from the export.\n";
+            return 1;
+        }
+    }
+
+    // Standalone Memora graph export.
+    auto relationshipMatchesExport = [&](const llvm::json::Object& edge) {
+        if (graphRelationship.empty() || graphRelationship == "all")
+            return true;
+
+        auto relationship = edge.getString("relationship");
+        return relationship && *relationship == graphRelationship;
+    };
+
+    if (!graphJsonOutput.empty()) {
+        llvm::json::Object graphExport;
+        llvm::json::Array exportNodes;
+        llvm::json::Array exportEdges;
+
+        for (const auto& nodeValue : TypeNodes) {
+            const auto* node = nodeValue.getAsObject();
+            if (!node)
+                continue;
+
+            auto id = node->getString("id");
+            auto name = node->getString("name");
+            auto kind = node->getString("kind");
+
+            if (!id || !name || !kind)
+                continue;
+
+            if (exportedNodeIds.find(id->str()) == exportedNodeIds.end())
+                continue;
+
+            llvm::json::Object exportedNode;
+            exportedNode["id"] = id->str();
+            exportedNode["name"] = name->str();
+            exportedNode["kind"] = kind->str();
+
+            if (auto count = node->getInteger("source_file_count"))
+                exportedNode["source_file_count"] = *count;
+
+            if (auto score = node->getInteger("coupling_score"))
+                exportedNode["coupling_score"] = *score;
+
+            if (auto score = node->getInteger("change_impact_score"))
+                exportedNode["change_impact_score"] = *score;
+
+            exportNodes.push_back(std::move(exportedNode));
+        }
+
+        for (const auto& edgeValue : TypeDependencies) {
+            const auto* edge = edgeValue.getAsObject();
+            if (!edge)
+                continue;
+
+            auto sourceId = edge->getString("source_type_id");
+            auto targetId = edge->getString("target_type_id");
+            auto relationship = edge->getString("relationship");
+
+            if (!sourceId || !targetId || !relationship)
+                continue;
+
+            if (exportedNodeIds.find(sourceId->str()) == exportedNodeIds.end() ||
+                exportedNodeIds.find(targetId->str()) == exportedNodeIds.end())
+                continue;
+
+            if (!relationshipMatchesExport(*edge))
+                continue;
+
+            llvm::json::Object exportedEdge;
+            exportedEdge["source"] = sourceId->str();
+            exportedEdge["target"] = targetId->str();
+            exportedEdge["relationship"] = relationship->str();
+
+            if (const auto* location = edge->getObject("location")) {
+                llvm::json::Object sourceLocation;
+
+                if (auto sourceFile = location->getString("file"))
+                    sourceLocation["file"] = sourceFile->str();
+
+                if (auto line = location->getInteger("line"))
+                    sourceLocation["line"] = *line;
+
+                if (auto column = location->getInteger("column"))
+                    sourceLocation["column"] = *column;
+
+                exportedEdge["source_location"] =
+                    std::move(sourceLocation);
+            }
+
+            exportEdges.push_back(std::move(exportedEdge));
+        }
+
+        graphExport["schema_version"] = 1;
+        graphExport["format"] = "memora-dependency-graph";
+        graphExport["namespace_filter"] = graphNamespace;
+        graphExport["relationship_filter"] = graphRelationship.empty() ? "all" : graphRelationship;
+        graphExport["root_filter"] = graphRoot;
+        graphExport["depth_limit"] = graphDepth;
+        graphExport["direction_filter"] = graphDirection;
+        graphExport["filtered"] = !graphNamespace.empty();
+        graphExport["node_count"] = static_cast<int64_t>(exportNodes.size());
+        graphExport["edge_count"] = static_cast<int64_t>(exportEdges.size());
+        graphExport["nodes"] = std::move(exportNodes);
+        graphExport["edges"] = std::move(exportEdges);
+
+        std::ofstream file(graphJsonOutput);
+        if (!file) {
+            std::cerr << "Error: cannot open JSON export file: "
+                      << graphJsonOutput << "\n";
+            return 1;
+        }
+
+        file << llvm::formatv(
+            "{0:2}\n",
+            llvm::json::Value(std::move(graphExport))
+        ).str();
+
+        if (!file) {
+            std::cerr << "Error: failed writing JSON export file.\n";
+            return 1;
+        }
+    }
+
+
+    if (!graphDotOutput.empty()) {
+        auto escapeDot = [](const std::string& value) {
+            std::string result;
+
+            for (char c : value) {
+                switch (c) {
+                    case '\\': result += "\\\\"; break;
+                    case '"':  result += "\\\""; break;
+                    case '\n': result += "\\n"; break;
+                    case '\r': break;
+                    default:   result += c; break;
+                }
+            }
+
+            return result;
+        };
+
+        auto nodeShape = [](const std::string& kind) -> const char* {
+            if (kind == "class" || kind == "record")
+                return "box";
+            if (kind == "struct")
+                return "component";
+            if (kind == "function" || kind == "method")
+                return "ellipse";
+            if (kind == "variable" || kind == "field")
+                return "note";
+            if (kind == "namespace")
+                return "folder";
+            if (kind == "enum")
+                return "hexagon";
+            return "oval";
+        };
+
+        auto nodeColor = [](const std::string& kind) -> const char* {
+            if (kind == "class" || kind == "record")
+                return "lightblue";
+            if (kind == "struct")
+                return "lightcyan";
+            if (kind == "function" || kind == "method")
+                return "lightgoldenrod";
+            if (kind == "variable" || kind == "field")
+                return "lightgrey";
+            if (kind == "namespace")
+                return "lavender";
+            if (kind == "enum")
+                return "honeydew";
+            return "white";
+        };
+
+        auto edgeStyle = [](const std::string& relationship)
+            -> const char* {
+            if (relationship == "inherits")
+                return "bold";
+            if (relationship == "contains")
+                return "solid";
+            if (relationship == "points_to" ||
+                relationship == "returns_pointer_to")
+                return "dashed";
+            if (relationship == "references" ||
+                relationship == "returns_reference_to")
+                return "dotted";
+            return "solid";
+        };
+
+        std::ofstream file(graphDotOutput);
+        if (!file) {
+            std::cerr << "Error: cannot open DOT export file: "
+                      << graphDotOutput << "\n";
+            return 1;
+        }
+
+        file << "digraph MemoraArchitecture {\n";
+        file << "  graph ["
+                "label=\"Memora Architecture Graph\", "
+                "labelloc=\"t\", "
+                "rankdir=\"LR\", "
+                "bgcolor=\"white\", "
+                "fontname=\"Helvetica\", "
+                "fontsize=20, "
+                "nodesep=0.65, "
+                "ranksep=1.0, "
+                "pad=0.35, "
+                "overlap=false, "
+                "splines=true"
+                "];\n";
+
+        file << "  node ["
+                "style=\"filled,rounded\", "
+                "fontname=\"Helvetica\", "
+                "fontsize=10, "
+                "color=\"#455A64\", "
+                "penwidth=1.3, "
+                "margin=\"0.16,0.10\""
+                "];\n";
+
+        file << "  edge ["
+                "fontname=\"Helvetica\", "
+                "fontsize=9, "
+                "color=\"#607D8B\", "
+                "fontcolor=\"#37474F\", "
+                "arrowsize=0.8"
+                "];\n";
+
+        // Export entity nodes with semantic shapes and colors.
+        for (const auto& nodeValue : TypeNodes) {
+            const auto* node = nodeValue.getAsObject();
+            if (!node)
+                continue;
+
+            auto id = node->getString("id");
+            auto name = node->getString("name");
+            auto kind = node->getString("kind");
+
+            if (!id || !name || !kind)
+                continue;
+
+            if (exportedNodeIds.find(id->str()) == exportedNodeIds.end())
+                continue;
+
+            file << "  \"" << escapeDot(id->str()) << "\" ["
+                 << "label=\"" << escapeDot(name->str()) << "\\n"
+                 << escapeDot(kind->str()) << "\", "
+                 << "shape=\"" << nodeShape(kind->str()) << "\", "
+                 << "fillcolor=\"" << nodeColor(kind->str()) << "\", "
+                 << "tooltip=\"" << escapeDot(name->str()) << "\"";
+
+            if (auto count = node->getInteger("source_file_count")) {
+                file << ", xlabel=\""
+                     << *count << " source file(s)\"";
+            }
+
+            file << "];\n";
+        }
+
+        // Export relationships with different visual line styles.
+        for (const auto& edgeValue : TypeDependencies) {
+            const auto* edge = edgeValue.getAsObject();
+            if (!edge)
+                continue;
+
+            auto sourceId = edge->getString("source_type_id");
+            auto targetId = edge->getString("target_type_id");
+            auto relationship = edge->getString("relationship");
+
+            if (!sourceId || !targetId || !relationship)
+                continue;
+
+            if (exportedNodeIds.find(sourceId->str()) == exportedNodeIds.end() ||
+                exportedNodeIds.find(targetId->str()) == exportedNodeIds.end())
+                continue;
+
+            if (!relationshipMatchesExport(*edge))
+                continue;
+
+            file << "  \"" << escapeDot(sourceId->str())
+                 << "\" -> \"" << escapeDot(targetId->str())
+                 << "\" ["
+                 << "label=\"" << escapeDot(relationship->str()) << "\", "
+                 << "style=\"" << edgeStyle(relationship->str()) << "\"";
+
+            if (const auto* location = edge->getObject("location")) {
+                std::string tooltip;
+
+                if (auto sourceFile = location->getString("file"))
+                    tooltip = sourceFile->str();
+
+                if (auto line = location->getInteger("line")) {
+                    if (!tooltip.empty())
+                        tooltip += ":";
+                    tooltip += std::to_string(*line);
+                }
+
+                if (auto column = location->getInteger("column")) {
+                    tooltip += ":" + std::to_string(*column);
+                }
+
+                if (!tooltip.empty())
+                    file << ", tooltip=\"" << escapeDot(tooltip) << "\"";
+            }
+
+            if (relationship->str() == "inherits") {
+                file << ", color=\"#1565C0\", penwidth=2.0";
+            } else if (relationship->str() == "contains") {
+                file << ", color=\"#2E7D32\", penwidth=1.6";
+            } else if (relationship->str() == "points_to" ||
+                       relationship->str() == "returns_pointer_to") {
+                file << ", color=\"#EF6C00\"";
+            } else if (relationship->str() == "references" ||
+                       relationship->str() == "returns_reference_to") {
+                file << ", color=\"#7B1FA2\"";
+            }
+
+            file << "];\n";
+        }
+
+        file << "}\n";
+
+        if (!file) {
+            std::cerr << "Error: failed writing DOT export file.\n";
+            return 1;
+        }
+    }
+
+
+    // Optional qualified-name dependency graph query.
+    // Reuses the analyzer's existing adjacency and impact calculations.
+    llvm::json::Object graphQuery;
+
+    if (!graphQueryName.empty()) {
+        graphQuery["query"] = graphQueryName;
+        graphQuery["found"] = false;
+
+        std::string matchedId;
+
+        for (const auto& nodeValue : TypeNodes) {
+            const auto* node = nodeValue.getAsObject();
+            if (!node)
+                continue;
+
+            auto name = node->getString("name");
+            auto id = node->getString("id");
+
+            if (!name || !id || name->str() != graphQueryName)
+                continue;
+
+            matchedId = id->str();
+            graphQuery["found"] = true;
+            graphQuery["id"] = matchedId;
+            graphQuery["name"] = name->str();
+
+            if (auto kind = node->getString("kind"))
+                graphQuery["kind"] = kind->str();
+
+            if (auto count = node->getInteger("source_file_count"))
+                graphQuery["source_file_count"] = *count;
+
+            if (auto score = node->getInteger("incoming_dependencies"))
+                graphQuery["incoming_dependencies"] = *score;
+
+            if (auto score = node->getInteger("outgoing_dependencies"))
+                graphQuery["outgoing_dependencies"] = *score;
+
+            if (auto score = node->getInteger("coupling_score"))
+                graphQuery["coupling_score"] = *score;
+
+            if (auto score = node->getInteger("change_impact_score"))
+                graphQuery["change_impact_score"] = *score;
+
+            break;
+        }
+
+        if (!matchedId.empty()) {
+            auto namesFor = [&](const std::set<std::string>& ids) {
+                llvm::json::Array result;
+
+                for (const auto& id : ids) {
+                    auto found = impactNodeNames.find(id);
+                    if (found != impactNodeNames.end())
+                        result.push_back(found->second);
+                }
+
+                return result;
+            };
+
+            graphQuery["direct_dependencies"] =
+                namesFor(impactOutgoing[matchedId]);
+
+            graphQuery["direct_dependents"] =
+                namesFor(impactIncoming[matchedId]);
+
+            graphQuery["transitive_dependencies"] =
+                namesFor(findReachableNodes(matchedId, impactOutgoing));
+
+            graphQuery["transitive_dependents"] =
+                namesFor(findReachableNodes(matchedId, impactIncoming));
+
+            bool inCircularDependency = false;
+            llvm::json::Array circularMembers;
+
+            for (const auto& component : circularComponents) {
+                if (std::find(
+                        component.begin(), component.end(), matchedId
+                    ) == component.end()) {
+                    continue;
+                }
+
+                inCircularDependency = true;
+
+                for (const auto& memberId : component) {
+                    auto found = recordNamesById.find(memberId);
+                    if (found != recordNamesById.end())
+                        circularMembers.push_back(found->second);
+                }
+
+                break;
+            }
+
+            graphQuery["in_circular_dependency"] = inCircularDependency;
+            graphQuery["circular_component"] = std::move(circularMembers);
+        }
+    }
 
     llvm::json::Object output;
     output["engine"] = "Memora Clang Frontend";
@@ -1068,6 +2094,8 @@ int main(int argc, const char** argv) {
     output["type_nodes"] = std::move(TypeNodes);
     output["type_dependencies"] = std::move(TypeDependencies);
     output["dependency_graph"] = std::move(graphSummary);
+    if (!graphQueryName.empty())
+        output["graph_query"] = std::move(graphQuery);
 output["inheritance"] = std::move(Inheritance);
     output["templates"] = std::move(Templates);
     output["compiler_configurations"] = std::move(CompilerConfigurations);

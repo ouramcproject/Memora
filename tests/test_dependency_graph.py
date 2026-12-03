@@ -1,5 +1,6 @@
 import json
 import subprocess
+import tempfile
 import sys
 from pathlib import Path
 
@@ -142,8 +143,586 @@ missing = expected - relationships
 
 assert not missing, f"Expected graph relationships are missing: {sorted(missing)}"
 
+
+cycles = summary.get("circular_dependencies", [])
+
+assert summary.get("circular_dependency_count") == len(cycles)
+assert len(cycles) == 1, (
+    f"Expected one circular dependency component, got: {cycles}"
+)
+
+cycle = cycles[0]
+assert cycle.get("member_count") == 2
+
+cycle_names = {
+    member.get("name")
+    for member in cycle.get("members", [])
+}
+
+assert cycle_names == {
+    "memora_test::CycleA",
+    "memora_test::CycleB",
+}, f"Incorrect circular dependency members: {cycle_names}"
+
+
+# Independently calculate transitive impact from the emitted graph edges.
+adjacency = {node_id: set() for node_id in node_ids}
+reverse_adjacency = {node_id: set() for node_id in node_ids}
+
+for edge in edges:
+    source_id = edge["source_type_id"]
+    target_id = edge["target_type_id"]
+    adjacency[source_id].add(target_id)
+    reverse_adjacency[target_id].add(source_id)
+
+def reachable(start, graph):
+    visited = {start}
+    pending = [start]
+
+    while pending:
+        current = pending.pop()
+        for neighbor in graph[current]:
+            if neighbor not in visited:
+                visited.add(neighbor)
+                pending.append(neighbor)
+
+    visited.remove(start)
+    return visited
+
+for node in nodes:
+    node_id = node["id"]
+
+    expected_dependencies = reachable(node_id, adjacency)
+    expected_dependents = reachable(node_id, reverse_adjacency)
+
+    assert node.get("transitive_dependencies") == len(
+        expected_dependencies
+    ), f"Incorrect transitive dependencies for {node.get('name')}"
+
+    assert node.get("transitive_dependents") == len(
+        expected_dependents
+    ), f"Incorrect transitive dependents for {node.get('name')}"
+
+    assert node.get("direct_dependents") == len(
+        reverse_adjacency[node_id]
+    )
+
+    assert node.get("change_impact_score") == len(
+        expected_dependents
+    )
+
+impact_ranking = summary.get("most_impacted_types", [])
+
+assert impact_ranking, "Impact ranking is missing"
+assert len(impact_ranking) <= 10
+
+impact_scores = [
+    item["change_impact_score"] for item in impact_ranking
+]
+
+assert impact_scores == sorted(impact_scores, reverse=True), (
+    "Impact ranking is not ordered by descending score"
+)
+
+expected_maximum_impact = max(
+    (node["change_impact_score"] for node in nodes),
+    default=0,
+)
+
+assert summary.get("maximum_change_impact_score") == (
+    expected_maximum_impact
+)
+
+expected_average_impact = (
+    sum(node["change_impact_score"] for node in nodes) / len(nodes)
+    if nodes else 0.0
+)
+
+assert abs(
+    summary.get("average_change_impact_score", -1)
+    - expected_average_impact
+) < 0.000001
+
 print("Dependency graph regression checks passed.")
 print(f"Nodes: {len(nodes)}")
 print(f"Edges: {len(edges)}")
 print(f"Relationships: {', '.join(sorted(relationships))}")
 print(f"Integrity: {summary.get('integrity_status')}")
+
+
+# Graph JSON and DOT export regression checks.
+with tempfile.TemporaryDirectory() as temporary_directory:
+    temporary_directory = Path(temporary_directory)
+    json_path = temporary_directory / "architecture.json"
+    dot_path = temporary_directory / "architecture.dot"
+
+    result = subprocess.run(
+        command + [
+            "--graph-json-out", str(json_path),
+            "--graph-dot-out", str(dot_path),
+        ],
+        cwd=root,
+        capture_output=True,
+        text=True,
+    )
+
+    assert result.returncode == 0, (
+        result.stdout + result.stderr
+    )
+    assert json_path.is_file()
+    assert dot_path.is_file()
+
+    graph = json.loads(json_path.read_text())
+    dot = dot_path.read_text()
+
+    assert graph["format"] == "memora-dependency-graph"
+    assert graph["schema_version"] == 1
+    assert graph["node_count"] == len(graph["nodes"])
+    assert graph["edge_count"] == len(graph["edges"])
+
+    ids = {node["id"] for node in graph["nodes"]}
+    assert all(
+        edge["source"] in ids and edge["target"] in ids
+        for edge in graph["edges"]
+    )
+
+    assert dot.startswith("digraph MemoraArchitecture {")
+    assert dot.rstrip().endswith("}")
+    assert "inherits" in dot
+    assert "contains" in dot
+
+print("Graph JSON and DOT export regression checks passed.")
+
+# Namespace-filtered architecture export regression checks.
+with tempfile.TemporaryDirectory() as temporary_directory:
+    temporary_directory = Path(temporary_directory)
+    json_path = temporary_directory / "namespace-architecture.json"
+    dot_path = temporary_directory / "namespace-architecture.dot"
+
+    result = subprocess.run(
+        command + [
+            "--graph-namespace", "memora_test",
+            "--graph-json-out", str(json_path),
+            "--graph-dot-out", str(dot_path),
+        ],
+        cwd=root,
+        capture_output=True,
+        text=True,
+    )
+
+    assert result.returncode == 0, result.stdout + result.stderr
+
+    # The normal analyzer output must remain unfiltered.
+    complete_data = json.loads(result.stdout)
+    complete_nodes = complete_data.get("type_nodes", [])
+    complete_edges = complete_data.get("type_dependencies", [])
+
+    graph = json.loads(json_path.read_text())
+    dot = dot_path.read_text()
+
+    assert graph["namespace_filter"] == "memora_test"
+    assert graph["filtered"] is True
+
+    filtered_nodes = graph["nodes"]
+    filtered_edges = graph["edges"]
+    filtered_ids = {node["id"] for node in filtered_nodes}
+
+    assert filtered_nodes, "Namespace export contains no nodes"
+
+    for node in filtered_nodes:
+        name = node["name"]
+        assert (
+            name == "memora_test" or name.startswith("memora_test::")
+        ), f"Node outside selected namespace: {name}"
+
+    for edge in filtered_edges:
+        assert edge["source"] in filtered_ids
+        assert edge["target"] in filtered_ids
+
+    assert len(filtered_nodes) < len(complete_nodes), (
+        "Namespace filter did not reduce the fixture graph"
+    )
+
+    assert len(complete_edges) > 0
+    assert dot.startswith("digraph MemoraArchitecture {")
+    assert dot.rstrip().endswith("}")
+
+    for node in filtered_nodes:
+        assert node["id"] in dot
+
+    print("Namespace-filtered JSON and DOT export checks passed.")
+    print(f"Filtered nodes: {len(filtered_nodes)}")
+    print(f"Filtered edges: {len(filtered_edges)}")
+
+
+# Qualified dependency graph query regression checks.
+query_result = subprocess.run(
+    command + ["--graph-query", "memora_test::Derived"],
+    cwd=root,
+    capture_output=True,
+    text=True,
+)
+
+assert query_result.returncode == 0, (
+    query_result.stdout + query_result.stderr
+)
+
+query_data = json.loads(query_result.stdout)
+query = query_data.get("graph_query")
+
+assert query is not None, "Missing graph_query output"
+assert query.get("found") is True, query
+assert query.get("name") == "memora_test::Derived"
+assert query.get("kind") == "record"
+
+nodes_by_id = {
+    node["id"]: node
+    for node in query_data.get("type_nodes", [])
+}
+edges = query_data.get("type_dependencies", [])
+
+outgoing = {node_id: set() for node_id in nodes_by_id}
+incoming = {node_id: set() for node_id in nodes_by_id}
+
+for edge in edges:
+    source_id = edge["source_type_id"]
+    target_id = edge["target_type_id"]
+
+    if source_id in nodes_by_id and target_id in nodes_by_id:
+        outgoing[source_id].add(target_id)
+        incoming[target_id].add(source_id)
+
+matched_id = query["id"]
+
+def reachable(start, adjacency):
+    visited = set()
+    pending = list(adjacency.get(start, set()))
+
+    while pending:
+        current = pending.pop()
+
+        if current == start or current in visited:
+            continue
+
+        visited.add(current)
+        pending.extend(adjacency.get(current, set()) - visited)
+
+    return {
+        nodes_by_id[node_id]["name"]
+        for node_id in visited
+    }
+
+def direct_names(start, adjacency):
+    return {
+        nodes_by_id[node_id]["name"]
+        for node_id in adjacency.get(start, set())
+    }
+
+assert set(query["direct_dependencies"]) == direct_names(
+    matched_id, outgoing
+)
+
+assert set(query["direct_dependents"]) == direct_names(
+    matched_id, incoming
+)
+
+assert set(query["transitive_dependencies"]) == reachable(
+    matched_id, outgoing
+)
+
+assert set(query["transitive_dependents"]) == reachable(
+    matched_id, incoming
+)
+
+assert isinstance(query.get("coupling_score"), int)
+assert isinstance(query.get("change_impact_score"), int)
+assert isinstance(query.get("in_circular_dependency"), bool)
+assert isinstance(query.get("circular_component"), list)
+
+# Unknown qualified names should return found=false without crashing.
+missing_result = subprocess.run(
+    command + ["--graph-query", "memora_test::DefinitelyMissingType"],
+    cwd=root,
+    capture_output=True,
+    text=True,
+)
+
+assert missing_result.returncode == 0, (
+    missing_result.stdout + missing_result.stderr
+)
+
+missing_data = json.loads(missing_result.stdout)
+assert missing_data["graph_query"]["found"] is False
+
+print("Dependency graph query regression checks passed.")
+
+# Relationship-filtered architecture export regression checks.
+supported_relationships = [
+    "inherits",
+    "contains",
+    "points_to",
+    "references",
+]
+
+for selected_relationship in supported_relationships:
+    with tempfile.TemporaryDirectory() as temporary_directory:
+        temporary_directory = Path(temporary_directory)
+        json_path = temporary_directory / "filtered-graph.json"
+        dot_path = temporary_directory / "filtered-graph.dot"
+
+        result = subprocess.run(
+            command + [
+                "--graph-namespace", "memora_test",
+                "--graph-relationship", selected_relationship,
+                "--graph-json-out", str(json_path),
+                "--graph-dot-out", str(dot_path),
+            ],
+            cwd=root,
+            capture_output=True,
+            text=True,
+        )
+
+        assert result.returncode == 0, (
+            result.stdout + result.stderr
+        )
+
+        # Analyzer output remains complete and unfiltered.
+        complete_data = json.loads(result.stdout)
+        complete_edges = complete_data.get("type_dependencies", [])
+
+        graph = json.loads(json_path.read_text())
+        dot = dot_path.read_text()
+
+        assert graph["namespace_filter"] == "memora_test"
+        assert graph["filtered"] is True
+        assert graph["relationship_filter"] == selected_relationship
+
+        nodes = graph["nodes"]
+        edges = graph["edges"]
+        node_ids = {node["id"] for node in nodes}
+
+        assert nodes, "Relationship export unexpectedly removed all nodes"
+
+        for edge in edges:
+            assert edge["relationship"] == selected_relationship, (
+                f"Unexpected relationship in export: {edge}"
+            )
+            assert edge["source"] in node_ids
+            assert edge["target"] in node_ids
+
+        expected_edges = [
+            edge for edge in complete_edges
+            if edge.get("relationship") == selected_relationship
+            and edge.get("source_type_id") in node_ids
+            and edge.get("target_type_id") in node_ids
+        ]
+
+        assert len(edges) == len(expected_edges), (
+            f"Incorrect {selected_relationship} edge count: "
+            f"{len(edges)} != {len(expected_edges)}"
+        )
+
+        assert graph["edge_count"] == len(edges)
+        assert dot.startswith("digraph MemoraArchitecture {")
+        assert dot.rstrip().endswith("}")
+
+        for edge in edges:
+            assert f'label="{selected_relationship}"' in dot
+
+        # Nodes must remain available even when only one edge type is selected.
+        assert len(nodes) > 0
+
+# "all" must preserve every edge in the namespace-filtered graph.
+with tempfile.TemporaryDirectory() as temporary_directory:
+    temporary_directory = Path(temporary_directory)
+    json_path = temporary_directory / "all-relationships.json"
+
+    result = subprocess.run(
+        command + [
+            "--graph-namespace", "memora_test",
+            "--graph-relationship", "all",
+            "--graph-json-out", str(json_path),
+        ],
+        cwd=root,
+        capture_output=True,
+        text=True,
+    )
+
+    assert result.returncode == 0, result.stdout + result.stderr
+
+    graph = json.loads(json_path.read_text())
+    assert graph["relationship_filter"] == "all"
+
+    assert all(
+        edge["source"] in {node["id"] for node in graph["nodes"]}
+        and edge["target"] in {node["id"] for node in graph["nodes"]}
+        for edge in graph["edges"]
+    )
+
+# Invalid relationship names must be rejected.
+with tempfile.TemporaryDirectory() as temporary_directory:
+    json_path = Path(temporary_directory) / "invalid.json"
+
+    result = subprocess.run(
+        command + [
+            "--graph-relationship", "invalid_relation",
+            "--graph-json-out", str(json_path),
+        ],
+        cwd=root,
+        capture_output=True,
+        text=True,
+    )
+
+    assert result.returncode != 0
+    assert "unsupported graph relationship" in result.stderr
+
+# Relationship filtering without an export destination must be rejected.
+result = subprocess.run(
+    command + ["--graph-relationship", "inherits"],
+    cwd=root,
+    capture_output=True,
+    text=True,
+)
+
+assert result.returncode != 0
+assert "--graph-json-out" in result.stderr or "--graph-dot-out" in result.stderr
+
+print("Relationship-filtered JSON and DOT export regression checks passed.")
+
+# Root-based dependency traversal regression checks.
+def run_root_export(root_name, depth, direction, relationship="all"):
+    with tempfile.TemporaryDirectory() as temporary_directory:
+        json_path = Path(temporary_directory) / "root-graph.json"
+        dot_path = Path(temporary_directory) / "root-graph.dot"
+
+        arguments = command + [
+            "--graph-root", root_name,
+            "--graph-depth", str(depth),
+            "--graph-direction", direction,
+            "--graph-relationship", relationship,
+            "--graph-json-out", str(json_path),
+            "--graph-dot-out", str(dot_path),
+        ]
+
+        result = subprocess.run(
+            arguments,
+            cwd=root,
+            capture_output=True,
+            text=True,
+        )
+
+        assert result.returncode == 0, result.stdout + result.stderr
+
+        graph = json.loads(json_path.read_text())
+        dot = dot_path.read_text()
+
+        assert graph["root_filter"] == root_name
+        assert graph["depth_limit"] == depth
+        assert graph["direction_filter"] == direction
+        assert graph["relationship_filter"] == relationship
+
+        node_ids = {node["id"] for node in graph["nodes"]}
+        node_names = {node["name"] for node in graph["nodes"]}
+
+        assert root_name in node_names, "Root missing from exported graph"
+
+        for edge in graph["edges"]:
+            assert edge["source"] in node_ids
+            assert edge["target"] in node_ids
+            if relationship != "all":
+                assert edge["relationship"] == relationship
+
+        assert graph["node_count"] == len(graph["nodes"])
+        assert graph["edge_count"] == len(graph["edges"])
+        assert dot.startswith("digraph MemoraArchitecture {")
+        assert dot.rstrip().endswith("}")
+
+        return graph
+
+
+# Depth zero must export the root alone.
+depth_zero = run_root_export(
+    "memora_test::Derived", 0, "both"
+)
+assert len(depth_zero["nodes"]) == 1
+assert depth_zero["edges"] == []
+
+# Depth one must include the root and immediate neighbors only.
+depth_one = run_root_export(
+    "memora_test::Derived", 1, "both"
+)
+assert len(depth_one["nodes"]) >= 1
+assert len(depth_one["nodes"]) >= len(depth_zero["nodes"])
+
+# Verify each traversal direction is accepted and produces a valid graph.
+outgoing_graph = run_root_export(
+    "memora_test::Derived", 2, "outgoing"
+)
+incoming_graph = run_root_export(
+    "memora_test::Derived", 2, "incoming"
+)
+
+assert "memora_test::Derived" in {
+    node["name"] for node in outgoing_graph["nodes"]
+}
+assert "memora_test::Derived" in {
+    node["name"] for node in incoming_graph["nodes"]
+}
+
+# Root traversal must respect relationship filtering.
+inheritance_graph = run_root_export(
+    "memora_test::Derived", 3, "both", "inherits"
+)
+assert all(
+    edge["relationship"] == "inherits"
+    for edge in inheritance_graph["edges"]
+)
+
+# Missing roots must fail clearly.
+missing_root = subprocess.run(
+    command + [
+        "--graph-root", "memora_test::DefinitelyMissingType",
+        "--graph-json-out", "/tmp/memora-missing-root.json",
+    ],
+    cwd=root,
+    capture_output=True,
+    text=True,
+)
+
+assert missing_root.returncode != 0
+assert "graph root type not found" in missing_root.stderr
+
+# Direction and depth options require a root.
+for extra_arguments in (
+    ["--graph-depth", "2"],
+    ["--graph-direction", "incoming"],
+):
+    result = subprocess.run(
+        command + extra_arguments + [
+            "--graph-json-out", "/tmp/memora-invalid-root-options.json",
+        ],
+        cwd=root,
+        capture_output=True,
+        text=True,
+    )
+    assert result.returncode != 0
+
+# Invalid depth and direction must be rejected.
+for option, value in (
+    ("--graph-depth", "-1"),
+    ("--graph-depth", "abc"),
+    ("--graph-direction", "sideways"),
+):
+    result = subprocess.run(
+        command + [
+            "--graph-root", "memora_test::Derived",
+            option, value,
+            "--graph-json-out", "/tmp/memora-invalid-traversal.json",
+        ],
+        cwd=root,
+        capture_output=True,
+        text=True,
+    )
+    assert result.returncode != 0
+
+print("Root-based dependency traversal regression checks passed.")

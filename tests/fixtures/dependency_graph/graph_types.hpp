@@ -2,6 +2,19 @@
 
 namespace memora_test {
 
+// Deliberate mutual dependency for circular-dependency regression testing.
+struct CycleB;
+
+struct CycleA {
+    CycleB* peer;
+};
+
+struct CycleB {
+    CycleA* peer;
+};
+
+
+
 struct Base {
     int identifier;
     virtual ~Base() = default;

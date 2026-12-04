@@ -58,3 +58,27 @@ Response fields: `compile_success`, `exit_code`, `stdout`, `stderr`, `timed_out`
 ## Important security boundary
 
 The runner applies container-level restrictions, but Docker containers share the host kernel. For an internet-facing service, use a dedicated disposable VM and consider a stronger isolation runtime such as gVisor or Firecracker, plus authentication, quotas, monitoring and rate limiting. Never mount host directories other than the per-job source directory into runner containers.
+
+
+## Linux service templates
+
+Templates are provided in `backend/deploy/`:
+
+- `memora-api.service` runs the API as a dedicated `memora` account and binds it to localhost.
+- `runner.env.example` contains the non-secret environment settings.
+- `nginx-memora-api.conf` provides TLS termination, request-size limits and basic per-IP rate limiting.
+
+These are templates, not a turnkey secure public deployment. The API account belongs to the Docker group, which is effectively root-equivalent on the host. Use a dedicated disposable VM, keep SSH and Docker daemon access restricted, configure a domain and TLS, monitor abuse, and use stronger sandbox isolation (gVisor or Firecracker) plus authentication before exposing execution to the public internet.
+
+### Install on a dedicated Debian/Ubuntu VM
+
+1. Install Docker Engine, Python 3.11+, Nginx and Certbot. Create a dedicated VM used only for this service.
+2. Clone the repository to `/opt/memora`, create a `memora` system account, and grant it Docker access only on this dedicated VM.
+3. Build the runner image: `docker build -t memora-cpp-runner:latest /opt/memora/backend/runner`.
+4. Create `/etc/memora/runner.env` from `backend/deploy/runner.env.example`, then set permissions to `0600`.
+5. Create a virtual environment at `/opt/memora/venv` and install `backend/requirements.txt`.
+6. Install the systemd unit as `/etc/systemd/system/memora-api.service`, then run `systemctl daemon-reload` and `systemctl enable --now memora-api`.
+7. Configure Nginx with a real API hostname and valid TLS certificate, then enable the site. Keep port 8000 bound to localhost and do not expose the Docker socket.
+8. Verify `https://YOUR_API_HOST/health` reports `runner_image_ready: true`.
+
+Do not publish the API endpoint until the host and sandbox have been hardened and tested. A GitHub Pages deployment alone cannot host this API.

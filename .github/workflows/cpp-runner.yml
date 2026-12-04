@@ -31,7 +31,7 @@ jobs:
       - name: Validate Python syntax
         run: python -m compileall -q backend
       - name: Run API tests
-        run: pytest -q backend/tests
+        run: PYTHONPATH=. pytest -q backend/tests
       - name: Build isolated C++ runner image
         run: docker build -t memora-cpp-runner:ci backend/runner
       - name: Test multi-file C++17 compilation and execution

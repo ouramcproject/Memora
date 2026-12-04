@@ -104,7 +104,7 @@ def compile_run(request: CompileRequest):
             "--memory", "256m", "--memory-swap", "256m",
             "--cpus", "1.0", "--pids-limit", "64",
             "--read-only",
-            "--tmpfs", "/tmp:rw,nosuid,nodev,noexec,size=64m",
+            "--tmpfs", "/tmp:rw,nosuid,nodev,size=64m,uid=65534,gid=65534",
             "--security-opt", "no-new-privileges",
             "--cap-drop", "ALL",
             "--user", "65534:65534",

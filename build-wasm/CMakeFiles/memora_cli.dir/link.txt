@@ -1,1 +1,0 @@
-/home/mithun/tools/emsdk/upstream/emscripten/em++ CMakeFiles/memora_cli.dir/engine/src/main.cpp.o -o memora_cli.js  libmemora_core.a 

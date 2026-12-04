@@ -1,1 +1,0 @@
-/home/mithun/tools/emsdk/upstream/emscripten/em++ CMakeFiles/memora_tests.dir/engine/tests/test_engine.cpp.o -o memora_tests.js  libmemora_core.a 

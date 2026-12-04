@@ -1,1 +1,0 @@
-/home/mithun/tools/emsdk/upstream/emscripten/em++ --bind -sMODULARIZE=1 -sEXPORT_NAME=createMemoraModule -sALLOW_MEMORY_GROWTH=1 -sENVIRONMENT=web CMakeFiles/memora_wasm.dir/wasm/bindings.cpp.o -o /home/mithun/Memora/web/memora.js  libmemora_core.a 

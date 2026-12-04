@@ -1,5 +1,6 @@
 # CMake build directories
 build/
+build-wasm/
 cmake-build-*/
 
 # Compiled binaries and object files
@@ -10,6 +11,7 @@ cmake-build-*/
 
 # WebAssembly build outputs
 *.wasm
+!web/memora.wasm
 *.js.map
 
 # Editor files

@@ -17,6 +17,7 @@
 #include <algorithm>
 #include <functional>
 #include <unordered_set>
+#include <queue>
 
 #include <cstdint>
 #include <map>
@@ -650,6 +651,8 @@ int main(int argc, const char** argv) {
     std::string graphNamespace;
     std::string graphRelationship;
     std::string graphQueryName;
+    std::string graphPathFrom;
+    std::string graphPathTo;
     std::string graphRoot;
     int graphDepth = -1;
     std::string graphDirection = "both";
@@ -664,6 +667,8 @@ int main(int argc, const char** argv) {
                 << "  memora_analyze --compdb <build-dir> "
                    "<source.cpp> [more.cpp ...]\n"
                 << "  --graph-query <qualified-name>\n"
+                << "  --graph-path-from <qualified-name>\n"
+                << "  --graph-path-to <qualified-name>\n"
                 << "  --graph-relationship <inherits|contains|points_to|references|all>\n"
                 << "  --graph-root <qualified-name>\n"
                 << "  --graph-depth <number>\n"
@@ -706,6 +711,32 @@ int main(int argc, const char** argv) {
                 return 1;
             }
             graphQueryName = argv[++i];
+            continue;
+        }
+
+        if (argument == "--graph-path-from") {
+            if (i + 1 >= argc || !graphPathFrom.empty()) {
+                std::cerr << "Error: --graph-path-from requires one qualified type name.\\n";
+                return 1;
+            }
+            graphPathFrom = argv[++i];
+            if (graphPathFrom.empty()) {
+                std::cerr << "Error: --graph-path-from cannot be empty.\\n";
+                return 1;
+            }
+            continue;
+        }
+
+        if (argument == "--graph-path-to") {
+            if (i + 1 >= argc || !graphPathTo.empty()) {
+                std::cerr << "Error: --graph-path-to requires one qualified type name.\\n";
+                return 1;
+            }
+            graphPathTo = argv[++i];
+            if (graphPathTo.empty()) {
+                std::cerr << "Error: --graph-path-to cannot be empty.\\n";
+                return 1;
+            }
             continue;
         }
 
@@ -819,6 +850,12 @@ int main(int argc, const char** argv) {
         (graphDepth != -1 || graphDirection != "both")) {
         std::cerr
             << "Error: --graph-depth and --graph-direction require --graph-root.\n";
+        return 1;
+    }
+
+    if (graphPathFrom.empty() != graphPathTo.empty()) {
+        std::cerr
+            << "Error: --graph-path-from and --graph-path-to must be provided together.\\n";
         return 1;
     }
 
@@ -2083,6 +2120,183 @@ int main(int argc, const char** argv) {
         }
     }
 
+
+    // Explain the shortest directed dependency path between two qualified types.
+    llvm::json::Object graphPath;
+
+    if (!graphPathFrom.empty() && !graphPathTo.empty()) {
+        graphPath["from"] = graphPathFrom;
+        graphPath["to"] = graphPathTo;
+        graphPath["found"] = false;
+
+        std::map<std::string, std::string> namesById;
+
+        for (const auto& nodeValue : TypeNodes) {
+            const auto* node = nodeValue.getAsObject();
+            if (!node)
+                continue;
+
+            auto id = node->getString("id");
+            auto name = node->getString("name");
+
+            if (id && name)
+                namesById[id->str()] = name->str();
+        }
+
+        auto fromIt = nodeIds.find(graphPathFrom);
+        auto toIt = nodeIds.find(graphPathTo);
+
+        const bool sourceFound = fromIt != nodeIds.end();
+        const bool targetFound = toIt != nodeIds.end();
+
+        graphPath["source_found"] = sourceFound;
+        graphPath["target_found"] = targetFound;
+
+        if (!sourceFound || !targetFound) {
+            graphPath["status"] = "endpoint_not_found";
+        } else {
+            // Keep edge indexes so parallel relationships and source locations
+            // are not lost during traversal.
+            std::map<std::string, std::vector<size_t>> adjacency;
+
+            for (size_t i = 0; i < TypeDependencies.size(); ++i) {
+                const auto* edge = TypeDependencies[i].getAsObject();
+                if (!edge)
+                    continue;
+
+                auto source = edge->getString("source_type_id");
+                auto target = edge->getString("target_type_id");
+
+                if (source && target)
+                    adjacency[source->str()].push_back(i);
+            }
+
+            const std::string sourceId = fromIt->second;
+            const std::string targetId = toIt->second;
+
+            std::queue<std::string> pending;
+            std::set<std::string> visited;
+
+            // child ID -> (parent ID, dependency-edge index)
+            std::map<std::string, std::pair<std::string, size_t>> parent;
+
+            pending.push(sourceId);
+            visited.insert(sourceId);
+
+            while (!pending.empty() && !visited.count(targetId)) {
+                std::string current = pending.front();
+                pending.pop();
+
+                for (size_t edgeIndex : adjacency[current]) {
+                    const auto* edge =
+                        TypeDependencies[edgeIndex].getAsObject();
+
+                    if (!edge)
+                        continue;
+
+                    auto next = edge->getString("target_type_id");
+
+                    if (!next || visited.count(next->str()))
+                        continue;
+
+                    const std::string nextId = next->str();
+
+                    visited.insert(nextId);
+                    parent[nextId] = {current, edgeIndex};
+                    pending.push(nextId);
+                }
+            }
+
+            if (!visited.count(targetId)) {
+                graphPath["status"] = "no_path";
+            } else {
+                std::vector<std::string> reversedNodes;
+                std::vector<size_t> reversedEdges;
+
+                std::string current = targetId;
+                reversedNodes.push_back(current);
+
+                while (current != sourceId) {
+                    auto it = parent.find(current);
+
+                    if (it == parent.end())
+                        break;
+
+                    reversedEdges.push_back(it->second.second);
+                    current = it->second.first;
+                    reversedNodes.push_back(current);
+                }
+
+                std::reverse(reversedNodes.begin(), reversedNodes.end());
+                std::reverse(reversedEdges.begin(), reversedEdges.end());
+
+                llvm::json::Array pathNodes;
+
+                for (const auto& id : reversedNodes) {
+                    llvm::json::Object node;
+                    node["id"] = id;
+
+                    auto name = namesById.find(id);
+                    if (name != namesById.end())
+                        node["name"] = name->second;
+
+                    pathNodes.push_back(std::move(node));
+                }
+
+                llvm::json::Array pathEdges;
+
+                for (size_t edgeIndex : reversedEdges) {
+                    const auto* edge =
+                        TypeDependencies[edgeIndex].getAsObject();
+
+                    if (!edge)
+                        continue;
+
+                    llvm::json::Object pathEdge;
+
+                    auto source = edge->getString("source_type");
+                    auto target = edge->getString("target_type");
+                    auto relationship = edge->getString("relationship");
+
+                    if (source)
+                        pathEdge["source"] = source->str();
+
+                    if (target)
+                        pathEdge["target"] = target->str();
+
+                    if (relationship)
+                        pathEdge["relationship"] = relationship->str();
+
+                    if (const auto* location =
+                            edge->getObject("location")) {
+                        llvm::json::Object copiedLocation;
+
+                        if (auto file = location->getString("file"))
+                            copiedLocation["file"] = file->str();
+
+                        if (auto line = location->getInteger("line"))
+                            copiedLocation["line"] = *line;
+
+                        if (auto column = location->getInteger("column"))
+                            copiedLocation["column"] = *column;
+
+                        pathEdge["location"] =
+                            std::move(copiedLocation);
+                    }
+
+                    pathEdges.push_back(std::move(pathEdge));
+                }
+
+                graphPath["found"] = true;
+                graphPath["status"] = "found";
+                graphPath["path_length"] =
+                    static_cast<int64_t>(reversedEdges.size());
+                graphPath["nodes"] = std::move(pathNodes);
+                graphPath["edges"] = std::move(pathEdges);
+            }
+        }
+    }
+
     llvm::json::Object output;
     output["engine"] = "Memora Clang Frontend";
     output["clang_ast_analysis"] = true;
@@ -2096,7 +2310,9 @@ int main(int argc, const char** argv) {
     output["dependency_graph"] = std::move(graphSummary);
     if (!graphQueryName.empty())
         output["graph_query"] = std::move(graphQuery);
-output["inheritance"] = std::move(Inheritance);
+    if (!graphPathFrom.empty() && !graphPathTo.empty())
+        output["graph_path"] = std::move(graphPath);
+    output["inheritance"] = std::move(Inheritance);
     output["templates"] = std::move(Templates);
     output["compiler_configurations"] = std::move(CompilerConfigurations);
 

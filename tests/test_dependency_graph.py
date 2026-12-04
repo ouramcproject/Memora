@@ -452,9 +452,108 @@ assert missing_result.returncode == 0, (
 )
 
 missing_data = json.loads(missing_result.stdout)
+
 assert missing_data["graph_query"]["found"] is False
 
-print("Dependency graph query regression checks passed.")
+# Shortest path: Derived directly inherits Base.
+path_result = subprocess.run(
+    command + [
+        "--graph-path-from", "memora_test::Derived",
+        "--graph-path-to", "memora_test::Base",
+    ],
+    cwd=root, capture_output=True, text=True,
+)
+
+assert path_result.returncode == 0, (
+    path_result.stdout + path_result.stderr
+)
+
+path = json.loads(path_result.stdout).get("graph_path")
+assert path is not None, "Missing graph_path output"
+assert path["found"] is True, path
+assert path["status"] == "found"
+assert path["path_length"] == 1
+
+assert [node["name"] for node in path["nodes"]] == [
+    "memora_test::Derived",
+    "memora_test::Base",
+]
+
+assert len(path["edges"]) == 1
+assert path["edges"][0]["relationship"] == "inherits"
+assert path["edges"][0]["source"] == "memora_test::Derived"
+assert path["edges"][0]["target"] == "memora_test::Base"
+
+location = path["edges"][0].get("location")
+assert isinstance(location, dict)
+assert location.get("file")
+assert isinstance(location.get("line"), int)
+
+# A type has a valid zero-hop path to itself.
+same_result = subprocess.run(
+    command + [
+        "--graph-path-from", "memora_test::Derived",
+        "--graph-path-to", "memora_test::Derived",
+    ],
+    cwd=root, capture_output=True, text=True,
+)
+
+assert same_result.returncode == 0, (
+    same_result.stdout + same_result.stderr
+)
+
+same_path = json.loads(same_result.stdout)["graph_path"]
+assert same_path["found"] is True
+assert same_path["path_length"] == 0
+assert len(same_path["nodes"]) == 1
+assert not same_path["edges"]
+
+# Existing endpoints with no directed route.
+no_path_result = subprocess.run(
+    command + [
+        "--graph-path-from", "memora_test::Base",
+        "--graph-path-to", "memora_test::Component",
+    ],
+    cwd=root, capture_output=True, text=True,
+)
+
+assert no_path_result.returncode == 0, (
+    no_path_result.stdout + no_path_result.stderr
+)
+
+no_path = json.loads(no_path_result.stdout)["graph_path"]
+assert no_path["found"] is False
+assert no_path["status"] == "no_path"
+
+# Missing destination endpoint.
+missing_path_result = subprocess.run(
+    command + [
+        "--graph-path-from", "memora_test::Derived",
+        "--graph-path-to", "memora_test::DefinitelyMissingType",
+    ],
+    cwd=root, capture_output=True, text=True,
+)
+
+assert missing_path_result.returncode == 0, (
+    missing_path_result.stdout + missing_path_result.stderr
+)
+
+missing_path = json.loads(missing_path_result.stdout)["graph_path"]
+assert missing_path["found"] is False
+assert missing_path["status"] == "endpoint_not_found"
+assert missing_path["source_found"] is True
+assert missing_path["target_found"] is False
+
+# Both endpoint arguments are mandatory.
+incomplete_result = subprocess.run(
+    command + ["--graph-path-from", "memora_test::Derived"],
+    cwd=root, capture_output=True, text=True,
+)
+
+assert incomplete_result.returncode != 0
+assert "must be provided together" in incomplete_result.stderr
+
+print("Dependency graph query and path explanation regression checks passed.")
 
 # Relationship-filtered architecture export regression checks.
 supported_relationships = [

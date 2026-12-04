@@ -3,7 +3,7 @@ set -u
 cd /workspace
 
 mapfile -d '' sources < <(
-    find /workspace -type f \\( -name '*.cpp' -o -name '*.cc' -o -name '*.cxx' \\) -print0 | sort -z
+    find /workspace -type f \( -name '*.cpp' -o -name '*.cc' -o -name '*.cxx' \) -print0 | sort -z
 )
 if [ "${#sources[@]}" -eq 0 ]; then
     echo "No C++ source files were found." >&2

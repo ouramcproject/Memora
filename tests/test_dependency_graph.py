@@ -82,6 +82,46 @@ for node in nodes:
         incoming[node_id] + outgoing[node_id]
     )
 
+# Independently verify graph topology metrics.
+unique_connections = {
+    (edge["source_type_id"], edge["target_type_id"])
+    for edge in edges
+    if edge["source_type_id"] != edge["target_type_id"]
+}
+
+expected_isolated = sum(
+    1 for node_id in node_ids
+    if incoming[node_id] == 0 and outgoing[node_id] == 0
+)
+
+expected_outgoing_only = sum(
+    1 for node_id in node_ids
+    if incoming[node_id] == 0 and outgoing[node_id] > 0
+)
+
+expected_incoming_only = sum(
+    1 for node_id in node_ids
+    if incoming[node_id] > 0 and outgoing[node_id] == 0
+)
+
+expected_connected = sum(
+    1 for node_id in node_ids
+    if incoming[node_id] > 0 or outgoing[node_id] > 0
+)
+
+possible_connections = len(node_ids) * (len(node_ids) - 1)
+expected_density = (
+    len(unique_connections) / possible_connections
+    if possible_connections else 0.0
+)
+
+assert summary.get("isolated_node_count") == expected_isolated
+assert summary.get("outgoing_only_node_count") == expected_outgoing_only
+assert summary.get("incoming_only_node_count") == expected_incoming_only
+assert summary.get("connected_node_count") == expected_connected
+assert summary.get("unique_connection_count") == len(unique_connections)
+assert abs(summary.get("graph_density", -1) - expected_density) < 0.000001
+
 ranking = summary.get("most_coupled_types", [])
 assert ranking, "Coupling ranking is missing"
 assert len(ranking) <= 10, "Coupling ranking exceeds its limit"

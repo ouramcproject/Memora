@@ -1541,10 +1541,85 @@ int main(int argc, const char** argv) {
     for (const auto& entry : relationshipCounts)
         relationshipSummary[entry.first] = entry.second;
 
+    // Calculate graph topology metrics using unique directed connections.
+    int64_t isolatedNodeCount = 0;
+    int64_t outgoingOnlyNodeCount = 0;
+    int64_t incomingOnlyNodeCount = 0;
+    int64_t connectedNodeCount = 0;
+
+    std::set<std::pair<std::string, std::string>> uniqueConnections;
+
+    for (const auto& dependencyValue : TypeDependencies) {
+        const auto* dependency = dependencyValue.getAsObject();
+        if (!dependency)
+            continue;
+
+        auto sourceId = dependency->getString("source_type_id");
+        auto targetId = dependency->getString("target_type_id");
+
+        if (sourceId && targetId &&
+            sourceId->str() != targetId->str()) {
+            uniqueConnections.emplace(
+                sourceId->str(), targetId->str()
+            );
+        }
+    }
+
+    for (const auto& nodeValue : TypeNodes) {
+        const auto* node = nodeValue.getAsObject();
+        if (!node)
+            continue;
+
+        auto id = node->getString("id");
+        if (!id)
+            continue;
+
+        const std::string nodeId = id->str();
+
+        const int64_t incoming =
+            incomingCounts.count(nodeId)
+                ? incomingCounts.at(nodeId)
+                : 0;
+
+        const int64_t outgoing =
+            outgoingCounts.count(nodeId)
+                ? outgoingCounts.at(nodeId)
+                : 0;
+
+        if (incoming == 0 && outgoing == 0)
+            ++isolatedNodeCount;
+        else if (incoming == 0)
+            ++outgoingOnlyNodeCount;
+        else if (outgoing == 0)
+            ++incomingOnlyNodeCount;
+
+        if (incoming > 0 || outgoing > 0)
+            ++connectedNodeCount;
+    }
+
+    const double nodeCount =
+        static_cast<double>(TypeNodes.size());
+
+    const double possibleConnections =
+        nodeCount * (nodeCount - 1.0);
+
+    const double graphDensity =
+        possibleConnections > 0.0
+            ? static_cast<double>(uniqueConnections.size()) /
+                  possibleConnections
+            : 0.0;
+
     llvm::json::Object graphSummary;
     graphSummary["node_count"] = static_cast<int64_t>(TypeNodes.size());
     graphSummary["edge_count"] =
         static_cast<int64_t>(TypeDependencies.size());
+    graphSummary["isolated_node_count"] = isolatedNodeCount;
+    graphSummary["outgoing_only_node_count"] = outgoingOnlyNodeCount;
+    graphSummary["incoming_only_node_count"] = incomingOnlyNodeCount;
+    graphSummary["connected_node_count"] = connectedNodeCount;
+    graphSummary["unique_connection_count"] =
+        static_cast<int64_t>(uniqueConnections.size());
+    graphSummary["graph_density"] = graphDensity;
     graphSummary["missing_source_nodes"] = missingSourceNodes;
     graphSummary["missing_target_nodes"] = missingTargetNodes;
     graphSummary["integrity_status"] =

@@ -91,6 +91,7 @@ def compile_run(request: CompileRequest):
 
     with tempfile.TemporaryDirectory(prefix="memora-job-") as temporary:
         work = Path(temporary)
+        work.chmod(0o755)
         for item in request.files:
             relative = validate_name(item.name)
             destination = work.joinpath(*relative.parts)

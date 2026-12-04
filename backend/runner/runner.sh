@@ -1,10 +1,9 @@
 #!/bin/bash
 set -u
 cd /workspace
+shopt -s globstar nullglob
+sources=(/workspace/**/*.cpp /workspace/**/*.cc /workspace/**/*.cxx)
 
-mapfile -d '' sources < <(
-    find /workspace -type f \( -name '*.cpp' -o -name '*.cc' -o -name '*.cxx' \) -print0 | sort -z
-)
 if [ "${#sources[@]}" -eq 0 ]; then
     echo "No C++ source files were found." >&2
     exit 2

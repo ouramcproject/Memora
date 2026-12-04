@@ -11,7 +11,7 @@ int multiply(int, int);
 int main() {
     int a = 0, b = 0;
     if (!(std::cin >> a >> b)) return 3;
-    std::cout << multiply(a, b) << '\\n';
+    std::cout << multiply(a, b) << '\n';
 }
 CPP
 cat > "$job/src/math.cpp" <<'CPP'

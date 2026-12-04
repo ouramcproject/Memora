@@ -85,6 +85,8 @@ def compile_run(request: CompileRequest):
         raise HTTPException(400, "Duplicate source file names are not allowed.")
     if not any(PurePosixPath(name).suffix.lower() in {".cpp", ".cc", ".cxx"} for name in names):
         raise HTTPException(400, "At least one .cpp, .cc or .cxx source file is required.")
+    if len(request.stdin.encode("utf-8")) > MAX_STDIN_BYTES:
+        raise HTTPException(413, "Standard input exceeds 32 KB.")
     total = sum(len(item.content.encode("utf-8")) for item in request.files)
     if total > MAX_SOURCE_BYTES:
         raise HTTPException(413, "Total source size exceeds 256 KB.")

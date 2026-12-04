@@ -122,6 +122,65 @@ assert summary.get("connected_node_count") == expected_connected
 assert summary.get("unique_connection_count") == len(unique_connections)
 assert abs(summary.get("graph_density", -1) - expected_density) < 0.000001
 
+
+# Independently verify weakly connected components.
+undirected = {node_id: set() for node_id in node_ids}
+
+for edge in edges:
+    source_id = edge["source_type_id"]
+    target_id = edge["target_type_id"]
+    undirected[source_id].add(target_id)
+    undirected[target_id].add(source_id)
+
+expected_components = []
+visited = set()
+
+for start in sorted(node_ids):
+    if start in visited:
+        continue
+
+    component = set()
+    pending = [start]
+    visited.add(start)
+
+    while pending:
+        current = pending.pop()
+        component.add(current)
+
+        for neighbor in undirected[current]:
+            if neighbor not in visited:
+                visited.add(neighbor)
+                pending.append(neighbor)
+
+    expected_components.append(component)
+
+actual_groups = {}
+for node in nodes:
+    component_id = node.get("component_id")
+    assert isinstance(component_id, int), (
+        "Node is missing a valid component_id"
+    )
+    actual_groups.setdefault(component_id, set()).add(node["id"])
+
+assert len(actual_groups) == len(expected_components), (
+    "Incorrect weakly connected component count"
+)
+
+assert summary.get("connected_component_count") == len(expected_components)
+
+expected_largest = max(
+    (len(component) for component in expected_components),
+    default=0,
+)
+
+assert summary.get("largest_component_size") == expected_largest
+
+assert {
+    frozenset(component) for component in actual_groups.values()
+} == {
+    frozenset(component) for component in expected_components
+}, "Node component assignments do not match graph connectivity"
+
 ranking = summary.get("most_coupled_types", [])
 assert ranking, "Coupling ranking is missing"
 assert len(ranking) <= 10, "Coupling ranking exceeds its limit"

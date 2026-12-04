@@ -1541,6 +1541,89 @@ int main(int argc, const char** argv) {
     for (const auto& entry : relationshipCounts)
         relationshipSummary[entry.first] = entry.second;
 
+    // Calculate weakly connected components using an undirected graph.
+    std::map<std::string, std::set<std::string>> undirectedAdjacency;
+
+    for (const auto& nodeValue : TypeNodes) {
+        const auto* node = nodeValue.getAsObject();
+        if (!node)
+            continue;
+
+        auto id = node->getString("id");
+        if (id)
+            undirectedAdjacency[id->str()];
+    }
+
+    for (const auto& dependencyValue : TypeDependencies) {
+        const auto* dependency = dependencyValue.getAsObject();
+        if (!dependency)
+            continue;
+
+        auto sourceId = dependency->getString("source_type_id");
+        auto targetId = dependency->getString("target_type_id");
+
+        if (!sourceId || !targetId)
+            continue;
+
+        const std::string source = sourceId->str();
+        const std::string target = targetId->str();
+
+        if (undirectedAdjacency.count(source) &&
+            undirectedAdjacency.count(target)) {
+            undirectedAdjacency[source].insert(target);
+            undirectedAdjacency[target].insert(source);
+        }
+    }
+
+    std::map<std::string, int64_t> componentIds;
+    int64_t componentCount = 0;
+    int64_t largestComponentSize = 0;
+
+    for (const auto& entry : undirectedAdjacency) {
+        const std::string& startNode = entry.first;
+
+        if (componentIds.count(startNode))
+            continue;
+
+        std::vector<std::string> pending;
+        pending.push_back(startNode);
+        componentIds[startNode] = componentCount;
+
+        int64_t componentSize = 0;
+
+        while (!pending.empty()) {
+            const std::string current = pending.back();
+            pending.pop_back();
+            ++componentSize;
+
+            for (const auto& neighbor : undirectedAdjacency.at(current)) {
+                if (componentIds.count(neighbor))
+                    continue;
+
+                componentIds[neighbor] = componentCount;
+                pending.push_back(neighbor);
+            }
+        }
+
+        largestComponentSize =
+            std::max(largestComponentSize, componentSize);
+        ++componentCount;
+    }
+
+    for (auto& nodeValue : TypeNodes) {
+        auto* node = nodeValue.getAsObject();
+        if (!node)
+            continue;
+
+        auto id = node->getString("id");
+        if (!id)
+            continue;
+
+        auto component = componentIds.find(id->str());
+        if (component != componentIds.end())
+            (*node)["component_id"] = component->second;
+    }
+
     // Calculate graph topology metrics using unique directed connections.
     int64_t isolatedNodeCount = 0;
     int64_t outgoingOnlyNodeCount = 0;
@@ -1620,6 +1703,8 @@ int main(int argc, const char** argv) {
     graphSummary["unique_connection_count"] =
         static_cast<int64_t>(uniqueConnections.size());
     graphSummary["graph_density"] = graphDensity;
+    graphSummary["connected_component_count"] = componentCount;
+    graphSummary["largest_component_size"] = largestComponentSize;
     graphSummary["missing_source_nodes"] = missingSourceNodes;
     graphSummary["missing_target_nodes"] = missingTargetNodes;
     graphSummary["integrity_status"] =

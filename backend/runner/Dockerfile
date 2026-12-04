@@ -1,7 +1,7 @@
 FROM debian:bookworm-slim
 
 RUN apt-get update \
-    && apt-get install -y --no-install-recommends g++ coreutils bash \
+    && apt-get install -y --no-install-recommends g++ coreutils \
     && rm -rf /var/lib/apt/lists/*
 
 COPY runner.sh /runner.sh

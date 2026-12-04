@@ -45,7 +45,7 @@ jobs:
           int main() {
               int a = 0, b = 0;
               if (!(std::cin >> a >> b)) return 3;
-              std::cout << add(a, b) << "\n";
+              std::cout << add(a, b) << "\\n";
               return 0;
           }
           CPP

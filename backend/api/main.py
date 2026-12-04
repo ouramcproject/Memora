@@ -78,8 +78,6 @@ def health():
 
 @app.post("/api/compile-run", response_model=CompileResponse)
 def compile_run(request: CompileRequest):
-    if not shutil.which(DOCKER):
-        raise HTTPException(503, "Docker is not installed on the backend host.")
     names = [item.name for item in request.files]
     if len(set(names)) != len(names):
         raise HTTPException(400, "Duplicate source file names are not allowed.")
@@ -90,6 +88,8 @@ def compile_run(request: CompileRequest):
     total = sum(len(item.content.encode("utf-8")) for item in request.files)
     if total > MAX_SOURCE_BYTES:
         raise HTTPException(413, "Total source size exceeds 256 KB.")
+    if not shutil.which(DOCKER):
+        raise HTTPException(503, "Docker is not installed on the backend host.")
 
     with tempfile.TemporaryDirectory(prefix="memora-job-") as temporary:
         work = Path(temporary)

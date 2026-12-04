@@ -1624,6 +1624,175 @@ int main(int argc, const char** argv) {
             (*node)["component_id"] = component->second;
     }
 
+
+    // Calculate strongly connected components across the complete directed graph.
+    std::map<std::string, std::set<std::string>> directedAdjacency;
+    std::map<std::string, std::pair<std::string, std::string>> nodeMetadata;
+
+    for (const auto& nodeValue : TypeNodes) {
+        const auto* node = nodeValue.getAsObject();
+        if (!node)
+            continue;
+
+        auto id = node->getString("id");
+        if (!id)
+            continue;
+
+        const std::string nodeId = id->str();
+        const std::string name =
+            node->getString("name")
+                ? node->getString("name")->str()
+                : nodeId;
+        const std::string kind =
+            node->getString("kind")
+                ? node->getString("kind")->str()
+                : "unknown";
+
+        directedAdjacency[nodeId];
+        nodeMetadata[nodeId] = {name, kind};
+    }
+
+    for (const auto& dependencyValue : TypeDependencies) {
+        const auto* dependency = dependencyValue.getAsObject();
+        if (!dependency)
+            continue;
+
+        auto sourceId = dependency->getString("source_type_id");
+        auto targetId = dependency->getString("target_type_id");
+
+        if (!sourceId || !targetId)
+            continue;
+
+        const std::string source = sourceId->str();
+        const std::string target = targetId->str();
+
+        if (directedAdjacency.count(source) &&
+            directedAdjacency.count(target)) {
+            directedAdjacency[source].insert(target);
+        }
+    }
+
+    std::map<std::string, int64_t> fullGraphDiscoveryIndex;
+    std::map<std::string, int64_t> fullGraphLowLink;
+    std::set<std::string> fullGraphOnTarjanStack;
+    std::vector<std::string> fullGraphTarjanStack;
+    std::vector<std::vector<std::string>> strongComponents;
+    int64_t fullGraphNextDiscoveryIndex = 0;
+
+    std::function<void(const std::string&)> fullGraphStrongConnect =
+        [&](const std::string& nodeId) {
+            fullGraphDiscoveryIndex[nodeId] = fullGraphNextDiscoveryIndex;
+            fullGraphLowLink[nodeId] = fullGraphNextDiscoveryIndex;
+            ++fullGraphNextDiscoveryIndex;
+
+            fullGraphTarjanStack.push_back(nodeId);
+            fullGraphOnTarjanStack.insert(nodeId);
+
+            for (const auto& neighbor : directedAdjacency.at(nodeId)) {
+                if (!fullGraphDiscoveryIndex.count(neighbor)) {
+                    fullGraphStrongConnect(neighbor);
+                    fullGraphLowLink[nodeId] = std::min(
+                        fullGraphLowLink[nodeId], fullGraphLowLink[neighbor]
+                    );
+                } else if (fullGraphOnTarjanStack.count(neighbor)) {
+                    fullGraphLowLink[nodeId] = std::min(
+                        fullGraphLowLink[nodeId], fullGraphDiscoveryIndex[neighbor]
+                    );
+                }
+            }
+
+            if (fullGraphLowLink[nodeId] == fullGraphDiscoveryIndex[nodeId]) {
+                std::vector<std::string> component;
+
+                while (!fullGraphTarjanStack.empty()) {
+                    std::string member = fullGraphTarjanStack.back();
+                    fullGraphTarjanStack.pop_back();
+                    fullGraphOnTarjanStack.erase(member);
+                    component.push_back(member);
+
+                    if (member == nodeId)
+                        break;
+                }
+
+                std::sort(component.begin(), component.end());
+                strongComponents.push_back(std::move(component));
+            }
+        };
+
+    for (const auto& entry : directedAdjacency) {
+        if (!fullGraphDiscoveryIndex.count(entry.first))
+            fullGraphStrongConnect(entry.first);
+    }
+
+    // Stable component numbering independent of traversal completion order.
+    std::sort(
+        strongComponents.begin(),
+        strongComponents.end(),
+        [](const auto& left, const auto& right) {
+            return left.front() < right.front();
+        }
+    );
+
+    std::map<std::string, int64_t> strongComponentIds;
+    int64_t cyclicComponentCount = 0;
+    int64_t largestStrongComponentSize = 0;
+    llvm::json::Array stronglyConnectedComponents;
+
+    for (size_t index = 0; index < strongComponents.size(); ++index) {
+        const auto& component = strongComponents[index];
+        const int64_t componentId = static_cast<int64_t>(index);
+
+        bool isCyclic = component.size() > 1;
+
+        llvm::json::Array members;
+
+        for (const auto& memberId : component) {
+            strongComponentIds[memberId] = componentId;
+
+            if (directedAdjacency.at(memberId).count(memberId))
+                isCyclic = true;
+
+            llvm::json::Object member;
+            member["id"] = memberId;
+            member["name"] = nodeMetadata.at(memberId).first;
+            member["kind"] = nodeMetadata.at(memberId).second;
+            members.push_back(std::move(member));
+        }
+
+        llvm::json::Object componentObject;
+        componentObject["component_id"] = componentId;
+        componentObject["member_count"] =
+            static_cast<int64_t>(component.size());
+        componentObject["is_cyclic"] = isCyclic;
+        componentObject["members"] = std::move(members);
+
+        stronglyConnectedComponents.push_back(
+            std::move(componentObject)
+        );
+
+        if (isCyclic)
+            ++cyclicComponentCount;
+
+        largestStrongComponentSize = std::max(
+            largestStrongComponentSize,
+            static_cast<int64_t>(component.size())
+        );
+    }
+
+    for (auto& nodeValue : TypeNodes) {
+        auto* node = nodeValue.getAsObject();
+        if (!node)
+            continue;
+
+        auto id = node->getString("id");
+        if (!id)
+            continue;
+
+        auto component = strongComponentIds.find(id->str());
+        if (component != strongComponentIds.end())
+            (*node)["strong_component_id"] = component->second;
+    }
+
     // Calculate graph topology metrics using unique directed connections.
     int64_t isolatedNodeCount = 0;
     int64_t outgoingOnlyNodeCount = 0;
@@ -1705,6 +1874,13 @@ int main(int argc, const char** argv) {
     graphSummary["graph_density"] = graphDensity;
     graphSummary["connected_component_count"] = componentCount;
     graphSummary["largest_component_size"] = largestComponentSize;
+    graphSummary["strongly_connected_component_count"] =
+        static_cast<int64_t>(strongComponents.size());
+    graphSummary["cyclic_component_count"] = cyclicComponentCount;
+    graphSummary["largest_strong_component_size"] =
+        largestStrongComponentSize;
+    graphSummary["strongly_connected_components"] =
+        std::move(stronglyConnectedComponents);
     graphSummary["missing_source_nodes"] = missingSourceNodes;
     graphSummary["missing_target_nodes"] = missingTargetNodes;
     graphSummary["integrity_status"] =

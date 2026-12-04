@@ -181,6 +181,109 @@ assert {
     frozenset(component) for component in expected_components
 }, "Node component assignments do not match graph connectivity"
 
+
+# Independently verify strongly connected components using Kosaraju's algorithm.
+directed = {node_id: set() for node_id in node_ids}
+reverse_directed = {node_id: set() for node_id in node_ids}
+
+for edge in edges:
+    source_id = edge["source_type_id"]
+    target_id = edge["target_type_id"]
+    directed[source_id].add(target_id)
+    reverse_directed[target_id].add(source_id)
+
+visited = set()
+finish_order = []
+
+def first_pass(node_id):
+    visited.add(node_id)
+    for neighbor in directed[node_id]:
+        if neighbor not in visited:
+            first_pass(neighbor)
+    finish_order.append(node_id)
+
+for node_id in sorted(node_ids):
+    if node_id not in visited:
+        first_pass(node_id)
+
+visited.clear()
+expected_strong_components = []
+
+def second_pass(node_id, component):
+    visited.add(node_id)
+    component.add(node_id)
+    for neighbor in reverse_directed[node_id]:
+        if neighbor not in visited:
+            second_pass(neighbor, component)
+
+for node_id in reversed(finish_order):
+    if node_id not in visited:
+        component = set()
+        second_pass(node_id, component)
+        expected_strong_components.append(component)
+
+actual_strong_groups = {}
+for node in nodes:
+    strong_id = node.get("strong_component_id")
+    assert isinstance(strong_id, int), (
+        "Node is missing a valid strong_component_id"
+    )
+    actual_strong_groups.setdefault(strong_id, set()).add(node["id"])
+
+assert {
+    frozenset(component)
+    for component in actual_strong_groups.values()
+} == {
+    frozenset(component)
+    for component in expected_strong_components
+}, "Strong component assignments do not match directed graph connectivity"
+
+assert summary.get("strongly_connected_component_count") == len(
+    expected_strong_components
+)
+
+expected_cyclic_count = sum(
+    1 for component in expected_strong_components
+    if len(component) > 1
+    or any(node_id in directed[node_id] for node_id in component)
+)
+
+assert summary.get("cyclic_component_count") == expected_cyclic_count
+
+expected_largest_strong = max(
+    (len(component) for component in expected_strong_components),
+    default=0,
+)
+
+assert summary.get("largest_strong_component_size") == expected_largest_strong
+
+reported_components = summary.get("strongly_connected_components", [])
+assert len(reported_components) == len(expected_strong_components)
+
+reported_groups = {}
+
+for component in reported_components:
+    members = component.get("members", [])
+    member_ids = {member.get("id") for member in members}
+
+    assert component.get("member_count") == len(members)
+    assert member_ids
+    assert all(member.get("name") for member in members)
+    assert all(member.get("kind") for member in members)
+
+    expected_is_cyclic = (
+        len(member_ids) > 1
+        or any(node_id in directed[node_id] for node_id in member_ids)
+    )
+
+    assert component.get("is_cyclic") is expected_is_cyclic
+    reported_groups[frozenset(member_ids)] = component
+
+assert set(reported_groups) == {
+    frozenset(component)
+    for component in expected_strong_components
+}, "Reported SCC summary does not match independently calculated SCCs"
+
 ranking = summary.get("most_coupled_types", [])
 assert ranking, "Coupling ranking is missing"
 assert len(ranking) <= 10, "Coupling ranking exceeds its limit"

@@ -1,19 +1,16 @@
-
 <!DOCTYPE html>
 <html lang="en">
 <head>
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
-
     <title>Memora | Memory Engineering Workbench</title>
-
     <link rel="stylesheet" href="style.css">
 </head>
-
 <body>
     <header>
         <h1>Memora</h1>
         <p>Memory & Performance Engineering Workbench</p>
+        <p><a href="runner.html" style="display:inline-block;padding:12px 20px;margin-top:12px;background:#2563eb;color:white;border-radius:8px;text-decoration:none;font-weight:600;">Open C++17 Compiler &amp; Runner →</a></p>
     </header>
 
     <main>
@@ -21,7 +18,6 @@
             <button class="mode-tab active" data-mode="analyze">
                 Memory Layout Analyzer
             </button>
-
             <button class="mode-tab" data-mode="optimize">
                 Memory Layout Optimization
             </button>
@@ -29,34 +25,22 @@
 
         <section class="panel">
             <h2>Structure Definition</h2>
-
             <label for="structName">Structure name</label>
             <input id="structName" value="Example">
-            
-<section class="parser-panel">
-    <h2>Analyze C/C++ Structure</h2>
 
-    <p>Paste a simple C/C++ struct declaration:</p>
-
-    <textarea
-        id="structInput"
-        rows="6"
-        placeholder="struct Example {
+            <section class="parser-panel">
+                <h2>Analyze C/C++ Structure</h2>
+                <p>Paste a simple C/C++ struct declaration:</p>
+                <textarea id="structInput" rows="6" placeholder="struct Example {
     char flag;
     int count;
     double value;
-};"
-    ></textarea>
-
-    <button id="parseStructBtn" type="button">
-        Parse Structure
-    </button>
-
-    <p id="parserMessage"></p>
-</section>
+};"></textarea>
+                <button id="parseStructBtn" type="button">Parse Structure</button>
+                <p id="parserMessage"></p>
+            </section>
 
             <div id="fields"></div>
-
             <button id="addFieldBtn">+ Add Field</button>
             <button id="analyzeBtn">Analyze Layout</button>
             <button id="resetBtn">Reset</button>
@@ -64,22 +48,10 @@
 
         <section class="panel">
             <h2>Memory Results</h2>
-
-            <p>Structure Size:
-                <strong id="sizeMetric">—</strong>
-            </p>
-
-            <p>Data Size:
-                <strong id="dataMetric">—</strong>
-            </p>
-
-            <p>Padding:
-                <strong id="paddingMetric">—</strong>
-            </p>
-
-            <p>Alignment:
-                <strong id="alignMetric">—</strong>
-            </p>
+            <p>Structure Size: <strong id="sizeMetric">—</strong></p>
+            <p>Data Size: <strong id="dataMetric">—</strong></p>
+            <p>Padding: <strong id="paddingMetric">—</strong></p>
+            <p>Alignment: <strong id="alignMetric">—</strong></p>
         </section>
 
         <section class="panel">
@@ -89,30 +61,22 @@
 
         <section class="panel">
             <h2>Field Details</h2>
-
             <table>
                 <thead>
                     <tr>
-                        <th>Field</th>
-                        <th>Type</th>
-                        <th>Offset</th>
-                        <th>Size</th>
-                        <th>Padding</th>
+                        <th>Field</th><th>Type</th><th>Offset</th><th>Size</th><th>Padding</th>
                     </tr>
                 </thead>
-
                 <tbody id="detailsBody"></tbody>
             </table>
         </section>
 
         <section id="optimizationPanel" class="panel hidden">
             <h2>Optimization Comparison</h2>
-
             <p>Original Size: <strong id="originalSize">—</strong></p>
             <p>Optimized Size: <strong id="optimizedSize">—</strong></p>
             <p>Bytes Saved: <strong id="savedBytes">—</strong></p>
             <p>Reduction: <strong id="savedPercent">—</strong></p>
-
             <p id="optimizationNote"></p>
         </section>
     </main>

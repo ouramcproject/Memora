@@ -116,6 +116,10 @@ Memora/
 └── README.md
 ```
 
+## C++17 Compile & Run Backend
+
+The `backend/` directory contains a FastAPI service and a Docker-based restricted runner. See [backend/README.md](backend/README.md) for setup, deployment and security requirements. GitHub Pages hosts only the frontend; the backend must be deployed separately on a dedicated Linux VM with Docker.
+
 ## Current Limitations
 
 - Layout calculations cover the data types currently supported by the C++ engine.

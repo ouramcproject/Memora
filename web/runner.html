@@ -1,0 +1,55 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Memora | C++17 Compiler & Runner</title>
+<style>
+*{box-sizing:border-box}body{margin:0;background:#080d18;color:#e5e7eb;font-family:system-ui,sans-serif}
+header{padding:22px 5%;background:#0c1424;border-bottom:1px solid #263247}header h1{margin:0;color:#73b7ff}
+main{max-width:1200px;margin:auto;padding:24px 5%}.panel{background:#111b2d;border:1px solid #334155;border-radius:12px;padding:18px;margin-bottom:18px}
+label{display:block;color:#aab7ca;font-size:13px;margin:10px 0 6px}input,textarea{width:100%;background:#080d18;color:#e5e7eb;border:1px solid #334155;border-radius:7px;padding:11px;font:14px ui-monospace,monospace}
+textarea{min-height:360px;resize:vertical;line-height:1.5}#stdin{min-height:75px}button{background:#2563eb;color:white;border:0;border-radius:7px;padding:11px 17px;font-weight:700;cursor:pointer;margin:8px 8px 0 0}button.secondary{background:#334155}
+.actions{display:flex;flex-wrap:wrap;align-items:center;gap:8px}.hint{color:#94a3b8;font-size:13px;line-height:1.5}#status{color:#93c5fd;margin-top:12px}pre{white-space:pre-wrap;overflow-wrap:anywhere;background:#080d18;border:1px solid #263247;border-radius:8px;padding:14px;min-height:80px}
+@media(max-width:650px){textarea{min-height:280px}}
+</style>
+</head>
+<body>
+<header><h1>Memora C++17 Compiler & Runner</h1><p class="hint">Compile and run complete C++17 programs, including multi-file projects.</p></header>
+<main>
+<section class="panel">
+<label for="apiUrl">Backend HTTPS URL</label>
+<input id="apiUrl" placeholder="https://your-memora-api.example.com">
+<p class="hint">The public website needs the separately hosted Memora backend. The URL is saved only in this browser.</p>
+<label for="extraFiles">Additional C++ source and header files</label>
+<input id="extraFiles" type="file" multiple accept=".cpp,.cc,.cxx,.h,.hpp,.hh,.hxx">
+<p id="fileStatus" class="hint">No additional files selected. The editor is submitted as main.cpp.</p>
+</section>
+<section class="panel">
+<label for="source">main.cpp</label>
+<textarea id="source" spellcheck="false">#include <iostream>
+#include <vector>
+
+int main() {
+    std::vector<int> values{10, 20, 30, 40};
+    int total = 0;
+
+    for (int value : values) {
+        total += value;
+    }
+
+    std::cout << "Memora C++17 is working!\n";
+    std::cout << "Total: " << total << '\n';
+    return 0;
+}</textarea>
+<label for="stdin">Program standard input (optional)</label>
+<textarea id="stdin" rows="3" placeholder="Input read by std::cin"></textarea>
+<div class="actions"><button id="run">Compile & Run</button><button class="secondary" id="reset">Reset Example</button></div>
+<div id="status" role="status">Ready. Configure your backend URL to run code.</div>
+</section>
+<section class="panel"><h2>Compiler diagnostics</h2><pre id="stderr">No diagnostics yet.</pre><h2>Program output</h2><pre id="stdout">No program output yet.</pre></section>
+<p class="hint">Limits: C++17, 32 files, 256 KB combined source, 2-second program runtime, 256 MB memory. OS-specific APIs, external libraries and hardware access are not provided.</p>
+</main>
+<script src="runner.js"></script>
+</body>
+</html>

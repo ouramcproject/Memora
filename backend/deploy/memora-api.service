@@ -1,0 +1,25 @@
+[Unit]
+Description=Memora C++17 Runner API
+After=network-online.target docker.service
+Wants=network-online.target
+Requires=docker.service
+
+[Service]
+Type=simple
+User=memora
+Group=memora
+SupplementaryGroups=docker
+WorkingDirectory=/opt/memora
+EnvironmentFile=/etc/memora/runner.env
+ExecStart=/opt/memora/venv/bin/uvicorn backend.api.main:app --host 127.0.0.1 --port 8000 --workers 1
+Restart=on-failure
+RestartSec=3
+UMask=0077
+NoNewPrivileges=true
+ProtectSystem=full
+ProtectHome=true
+PrivateTmp=false
+ReadWritePaths=/tmp
+
+[Install]
+WantedBy=multi-user.target

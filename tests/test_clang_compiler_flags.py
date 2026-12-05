@@ -87,5 +87,45 @@ configured_functions = [
 assert "configured_build" in configured_functions
 assert "default_build" not in configured_functions
 
+
+# Project mode: resolve a relative source path using the command's Directory.
+with tempfile.TemporaryDirectory(prefix="memora-relative-compdb-") as temp_dir:
+    project = pathlib.Path(temp_dir) / "project"
+    source_dir = project / "src"
+    build_dir = project / "build"
+
+    source_dir.mkdir(parents=True)
+    build_dir.mkdir()
+
+    relative_source = source_dir / "relative.cpp"
+    relative_source.write_text(source.read_text())
+
+    relative_database = [{
+        "directory": str(project),
+        "command": (
+            "clang++ -std=c++17 -DMEMORA_CONFIGURED_FLAG=1 -c "
+            "src/relative.cpp"
+        ),
+        "file": "src/relative.cpp"
+    }]
+
+    (build_dir / "compile_commands.json").write_text(
+        json.dumps(relative_database, indent=2)
+    )
+
+    relative_data = run_analyzer([
+        "--project", str(project),
+        "--compdb", str(build_dir)
+    ])
+
+    relative_functions = [
+        item["name"] for item in relative_data["functions"]
+    ]
+
+    assert "configured_build" in relative_functions, relative_functions
+    assert "default_build" not in relative_functions, relative_functions
+
+print("Memora relative project compilation database test: PASSED")
+
 print("Memora Compiler Flags Tests: PASSED")
 print("Compilation database macro was respected.")

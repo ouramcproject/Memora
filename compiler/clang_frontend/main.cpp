@@ -2262,8 +2262,7 @@ int main(int argc, const char** argv) {
     }
 
 
-    // When a compilation database is supplied, analyze only translation
-    // units that have real compiler commands in that database.
+    // Resolve project compilation entries against each command's Directory.
     if (!projectDirectory.empty() && !compdbDirectory.empty()) {
         namespace fs = std::filesystem;
 
@@ -2276,22 +2275,36 @@ int main(int argc, const char** argv) {
 
         std::set<std::string> configuredFiles;
 
-        for (const auto& file : compilationDatabase->getAllFiles()) {
-            fs::path absoluteFile = fs::weakly_canonical(file, pathError);
-            if (pathError) {
-                pathError.clear();
+        for (const auto& command : compilationDatabase->getAllCompileCommands()) {
+            fs::path commandDirectory(command.Directory);
+
+            if (commandDirectory.is_relative())
+                commandDirectory = fs::path(compdbDirectory) / commandDirectory;
+
+            fs::path commandFile(command.Filename);
+
+            if (commandFile.is_relative())
+                commandFile = commandDirectory / commandFile;
+
+            pathError.clear();
+            fs::path absoluteFile =
+                fs::weakly_canonical(commandFile, pathError);
+
+            if (pathError)
                 continue;
-            }
 
             fs::path relative = absoluteFile.lexically_relative(root);
+
             if (relative.empty() || relative.is_absolute() ||
                 *relative.begin() == "..") {
                 continue;
             }
 
             bool isTestFile = false;
+
             for (const auto& component : relative) {
                 const std::string directory = component.string();
+
                 if (directory == "tests" || directory == "test" ||
                     directory == "testing") {
                     isTestFile = true;

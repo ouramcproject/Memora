@@ -84,3 +84,92 @@ def test_duplicate_names_are_rejected():
         {"name": "main.cpp", "content": "int main(){}"},
     ]})
     assert response.status_code == 400
+
+
+def test_health_reports_missing_docker(monkeypatch):
+    monkeypatch.setattr(main.shutil, "which", lambda _: None)
+    response = client.get("/health")
+
+    assert response.status_code == 200
+    assert response.json()["docker_available"] is False
+    assert response.json()["runner_image_ready"] is False
+
+
+def test_success_response_includes_runtime_metrics(monkeypatch):
+    monkeypatch.setattr(main.shutil, "which", lambda _: "/usr/bin/docker")
+
+    def fake_run(command, **kwargs):
+        return SimpleNamespace(
+            returncode=0,
+            stdout="MEMORA_COMPILE_OK\n42\n",
+            stderr="",
+        )
+
+    monkeypatch.setattr(main.subprocess, "run", fake_run)
+
+    response = client.post("/api/compile-run", json={
+        "files": [{"name": "main.cpp", "content": "int main(){return 0;}"}],
+    })
+
+    data = response.json()
+    assert response.status_code == 200
+    assert data["compile_success"] is True
+    assert data["exit_code"] == 0
+    assert data["wall_time_ms"] >= 0
+    assert data["timed_out"] is False
+    assert data["timeout_phase"] is None
+    assert data["output_truncated"] is False
+
+
+def test_execution_timeout_is_identified(monkeypatch):
+    monkeypatch.setattr(main.shutil, "which", lambda _: "/usr/bin/docker")
+    monkeypatch.setattr(
+        main.subprocess,
+        "run",
+        lambda *args, **kwargs: SimpleNamespace(
+            returncode=124,
+            stdout="MEMORA_COMPILE_OK\n",
+            stderr="Program exceeded the 2-second execution limit.",
+        ),
+    )
+
+    response = client.post("/api/compile-run", json={
+        "files": [{"name": "main.cpp", "content": "int main(){while(true){}}"}],
+    })
+
+    data = response.json()
+    assert data["compile_success"] is True
+    assert data["timed_out"] is True
+    assert data["timeout_phase"] == "execution"
+
+
+def test_compilation_timeout_is_identified(monkeypatch):
+    monkeypatch.setattr(main.shutil, "which", lambda _: "/usr/bin/docker")
+    monkeypatch.setattr(
+        main.subprocess,
+        "run",
+        lambda *args, **kwargs: SimpleNamespace(
+            returncode=124,
+            stdout="=== C++17 COMPILATION ===\n",
+            stderr="Compilation exceeded the 5-second limit.",
+        ),
+    )
+
+    response = client.post("/api/compile-run", json={
+        "files": [{"name": "main.cpp", "content": "int main(){return 0;}"}],
+    })
+
+    data = response.json()
+    assert data["compile_success"] is False
+    assert data["timed_out"] is True
+    assert data["timeout_phase"] == "compilation"
+
+
+@pytest.mark.parametrize("name", [
+    "src/./main.cpp",
+    "src//main.cpp",
+    r"src\\main.cpp",
+])
+def test_rejects_noncanonical_source_paths(name):
+    with pytest.raises(HTTPException):
+        main.validate_name(name)

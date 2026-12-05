@@ -1,87 +1,196 @@
+
 <!DOCTYPE html>
 <html lang="en">
 <head>
-    <meta charset="UTF-8">
-    <meta name="viewport" content="width=device-width, initial-scale=1.0">
-    <title>Memora | Memory Engineering Workbench</title>
-    <link rel="stylesheet" href="style.css">
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>Memora | Engineering Workbench</title>
+
+<style>
+*{box-sizing:border-box}
+body{
+    margin:0;
+    background:#10141d;
+    color:#e8edf5;
+    font-family:Arial,sans-serif
+}
+header{
+    padding:30px;
+    background:#171e2b;
+    border-bottom:1px solid #303b4e
+}
+header h1{
+    margin:0;
+    color:#73b7ff;
+    font-size:32px
+}
+header p{color:#aab7ca}
+main{
+    max-width:1150px;
+    margin:auto;
+    padding:25px
+}
+.section{
+    margin-bottom:30px
+}
+.section h2{color:#73b7ff}
+.grid{
+    display:grid;
+    grid-template-columns:repeat(auto-fit,minmax(250px,1fr));
+    gap:18px
+}
+.card{
+    background:#171e2b;
+    border:1px solid #303b4e;
+    border-radius:12px;
+    padding:22px;
+    transition:.2s
+}
+.card:hover{
+    border-color:#73b7ff;
+    transform:translateY(-3px)
+}
+.card h3{margin-top:0}
+.card p{
+    color:#aab7ca;
+    line-height:1.6
+}
+.card a{
+    display:inline-block;
+    margin-top:10px;
+    padding:10px 15px;
+    background:#1769aa;
+    color:white;
+    text-decoration:none;
+    border-radius:7px
+}
+.card a:hover{background:#2584d0}
+.status{
+    background:#202b3c;
+    border-radius:10px;
+    padding:18px;
+    line-height:1.8
+}
+.status strong{color:#7ed9a3}
+footer{
+    text-align:center;
+    padding:25px;
+    color:#8291a8
+}
+</style>
 </head>
+
 <body>
-    <header>
-        <h1>Memora</h1>
-        <p>Memory & Performance Engineering Workbench</p>
-        <p><a href="runner.html" style="display:inline-block;padding:12px 20px;margin-top:12px;background:#2563eb;color:white;border-radius:8px;text-decoration:none;font-weight:600;">Open C++17 Compiler &amp; Runner →</a></p>
-    </header>
 
-    <main>
-        <nav class="tabs">
-            <button class="mode-tab active" data-mode="analyze">
-                Memory Layout Analyzer
-            </button>
-            <button class="mode-tab" data-mode="optimize">
-                Memory Layout Optimization
-            </button>
-        </nav>
+<header>
+    <h1>Memora</h1>
+    <p>Memory & Performance Engineering Workbench</p>
+    <p>Explore memory layouts, inspect C/C++ projects, and identify potential engineering risks.</p>
+</header>
 
-        <section class="panel">
-            <h2>Structure Definition</h2>
-            <label for="structName">Structure name</label>
-            <input id="structName" value="Example">
+<main>
 
-            <section class="parser-panel">
-                <h2>Analyze C/C++ Structure</h2>
-                <p>Paste a simple C/C++ struct declaration:</p>
-                <textarea id="structInput" rows="6" placeholder="struct Example {
-    char flag;
-    int count;
-    double value;
-};"></textarea>
-                <button id="parseStructBtn" type="button">Parse Structure</button>
-                <p id="parserMessage"></p>
-            </section>
+<section class="section">
+    <h2>Engineering Tools</h2>
 
-            <div id="fields"></div>
-            <button id="addFieldBtn">+ Add Field</button>
-            <button id="analyzeBtn">Analyze Layout</button>
-            <button id="resetBtn">Reset</button>
-        </section>
+    <div class="grid">
 
-        <section class="panel">
-            <h2>Memory Results</h2>
-            <p>Structure Size: <strong id="sizeMetric">—</strong></p>
-            <p>Data Size: <strong id="dataMetric">—</strong></p>
-            <p>Padding: <strong id="paddingMetric">—</strong></p>
-            <p>Alignment: <strong id="alignMetric">—</strong></p>
-        </section>
+        <article class="card">
+            <h3>Memory Layout Analyzer</h3>
+            <p>
+                Calculate field offsets, alignment, padding,
+                structure size, and compare field arrangements.
+            </p>
+            <a href="analyzer.html">Open Analyzer</a>
+        </article>
 
-        <section class="panel">
-            <h2>Memory Map</h2>
-            <div id="memoryMap"></div>
-        </section>
+        <article class="card">
+            <h3>C/C++ Struct Parser</h3>
+            <p>
+                Enter a supported C/C++ structure declaration
+                and analyze its memory layout.
+            </p>
+            <a href="analyzer.html">Open Struct Parser</a>
+        </article>
 
-        <section class="panel">
-            <h2>Field Details</h2>
-            <table>
-                <thead>
-                    <tr>
-                        <th>Field</th><th>Type</th><th>Offset</th><th>Size</th><th>Padding</th>
-                    </tr>
-                </thead>
-                <tbody id="detailsBody"></tbody>
-            </table>
-        </section>
+        <article class="card">
+            <h3>Project Workspace</h3>
+            <p>
+                Load a local project folder, browse source files,
+                and inspect project-level information.
+            </p>
+            <a href="project.html">Open Workspace</a>
+        </article>
 
-        <section id="optimizationPanel" class="panel hidden">
-            <h2>Optimization Comparison</h2>
-            <p>Original Size: <strong id="originalSize">—</strong></p>
-            <p>Optimized Size: <strong id="optimizedSize">—</strong></p>
-            <p>Bytes Saved: <strong id="savedBytes">—</strong></p>
-            <p>Reduction: <strong id="savedPercent">—</strong></p>
-            <p id="optimizationNote"></p>
-        </section>
-    </main>
+        <article class="card">
+            <h3>Source Code Scanner</h3>
+            <p>
+                Scan multiple C/C++ files for structures,
+                pointers, arrays, functions, and allocation patterns.
+            </p>
+            <a href="scan.html">Open Scanner</a>
+        </article>
 
-    <script src="memora.js"></script>
-    <script src="app.js"></script>
+        <article class="card">
+            <h3>Memory Risk Analyzer</h3>
+            <p>
+                Detect potential memory-management,
+                buffer-safety, and performance concerns.
+            </p>
+            <a href="risk.html">Open Risk Analyzer</a>
+        </article>
+
+        <article class="card">
+            <h3>Engineering Reports</h3>
+            <p>
+                Import Clang analyzer JSON results, review project-wide
+                engineering metrics, and export HTML, CSV, or PDF reports.
+            </p>
+            <a href="report.html">Open Engineering Reports</a>
+        </article>
+
+    </div>
+</section>
+
+<section class="section">
+    <h2>Analysis Workflow</h2>
+
+    <div class="status">
+        <strong>Recommended workflow</strong><br>
+        1. Load your C/C++ project in Project Workspace.<br>
+        2. Scan source and header files.<br>
+        3. Review potential memory risks.<br>
+        4. Analyze important structures in the Memory Layout Analyzer.<br>
+        5. Compare layouts and review optimization opportunities.<br>
+        6. Generate and export an Engineering Report.
+    </div>
+</section>
+
+<section class="section">
+    <h2>Engineering Scope</h2>
+
+    <div class="status">
+        Memora combines a native C++ memory-layout engine
+        with browser-based project inspection tools.
+
+        <br><br>
+
+        Project scanning and risk detection currently use
+        static pattern analysis. They do not execute the
+        uploaded project or measure actual runtime memory usage.
+
+        <br><br>
+
+        The memory-layout engine provides calculated layout
+        results for supported data types and assumptions.
+    </div>
+</section>
+
+</main>
+
+<footer>
+    Memora | C++ · WebAssembly · Systems Engineering
+</footer>
+
 </body>
 </html>

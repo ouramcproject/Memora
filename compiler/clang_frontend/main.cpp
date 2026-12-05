@@ -1,5 +1,8 @@
 #include <clang/AST/ASTConsumer.h>
 #include <clang/AST/Decl.h>
+#include <clang/AST/Expr.h>
+#include <clang/AST/ExprCXX.h>
+#include <clang/Lex/Lexer.h>
 #include <clang/AST/DeclCXX.h>
 #include <clang/AST/DeclTemplate.h>
 #include <clang/AST/RecursiveASTVisitor.h>
@@ -17,6 +20,7 @@
 #include <algorithm>
 #include <functional>
 #include <unordered_set>
+#include <unordered_map>
 #include <queue>
 
 #include <cstdint>
@@ -27,13 +31,17 @@
 #include <memory>
 #include <string>
 #include <vector>
+#include <filesystem>
 
 namespace {
 
 llvm::json::Array Records;
 llvm::json::Array Fields;
 llvm::json::Array Functions;
+llvm::json::Array FunctionComplexity;
+llvm::json::Array FunctionCallEdges;
 llvm::json::Array Variables;
+llvm::json::Array AllocationEvents;
 llvm::json::Array Namespaces;
 llvm::json::Array Inheritance;
 llvm::json::Array TypeDependencies;
@@ -44,6 +52,7 @@ std::unordered_set<std::string> SeenRecords;
 std::unordered_set<std::string> SeenFields;
 std::unordered_set<std::string> SeenFunctions;
 std::unordered_set<std::string> SeenVariables;
+std::unordered_set<std::string> SeenAllocationEvents;
 std::unordered_set<std::string> SeenNamespaces;
 
 llvm::json::Object sourceLocation(
@@ -130,6 +139,123 @@ public:
             item["alignment_bytes"] = static_cast<int64_t>(
                 recordLayout.getAlignment().getQuantity()
             );
+
+            // Conservative padding analysis.
+            // Only analyze ordinary, non-overlapping record layouts.
+            item["padding_analysis_status"] = "unsupported_complex_layout";
+
+            bool paddingSupported = !declaration->isUnion();
+
+            if (const auto* cxxRecord =
+                    llvm::dyn_cast<clang::CXXRecordDecl>(declaration)) {
+                if (!cxxRecord->isStandardLayout() ||
+                    cxxRecord->getNumBases() != 0) {
+                    paddingSupported = false;
+                }
+            }
+
+            int64_t internalPadding = 0;
+            int64_t previousEnd = 0;
+            bool hasFields = false;
+            llvm::json::Array paddingRegions;
+
+            if (paddingSupported) {
+                unsigned fieldIndex = 0;
+
+                for (const clang::FieldDecl* field : declaration->fields()) {
+                    if (field->isBitField()) {
+                        paddingSupported = false;
+                        break;
+                    }
+
+                    clang::QualType fieldType = field->getType();
+
+                    if (fieldType->isIncompleteType() ||
+                        fieldType->isDependentType() ||
+                        fieldType->isVariablyModifiedType()) {
+                        paddingSupported = false;
+                        break;
+                    }
+
+                    const int64_t offsetBits =
+                        static_cast<int64_t>(
+                            recordLayout.getFieldOffset(fieldIndex)
+                        );
+
+                    const int64_t fieldSize =
+                        static_cast<int64_t>(
+                            context.getTypeInfoInChars(fieldType)
+                                .Width.getQuantity()
+                        );
+
+                    ++fieldIndex;
+
+                    // Byte-level padding analysis requires byte-aligned fields.
+                    if (offsetBits < 0 || offsetBits % 8 != 0 ||
+                        fieldSize <= 0) {
+                        paddingSupported = false;
+                        break;
+                    }
+
+                    const int64_t offsetBytes = offsetBits / 8;
+                    const int64_t fieldEnd = offsetBytes + fieldSize;
+                    const int64_t recordSize =
+                        static_cast<int64_t>(
+                            recordLayout.getSize().getQuantity()
+                        );
+
+                    // Overlapping fields or unexpected layout: do not guess.
+                    if (offsetBytes < previousEnd ||
+                        fieldEnd > recordSize) {
+                        paddingSupported = false;
+                        break;
+                    }
+
+                    hasFields = true;
+
+                    if (offsetBytes > previousEnd) {
+                        const int64_t gap = offsetBytes - previousEnd;
+                        internalPadding += gap;
+
+                        llvm::json::Object region;
+                        region["kind"] = "internal";
+                        region["offset_bytes"] = previousEnd;
+                        region["size_bytes"] = gap;
+                        paddingRegions.push_back(std::move(region));
+                    }
+
+                    previousEnd = fieldEnd;
+                }
+            }
+
+            if (paddingSupported && hasFields) {
+                const int64_t recordSize =
+                    static_cast<int64_t>(
+                        recordLayout.getSize().getQuantity()
+                    );
+
+                const int64_t tailPadding = recordSize - previousEnd;
+
+                if (tailPadding < 0) {
+                    paddingSupported = false;
+                } else {
+                    if (tailPadding > 0) {
+                        llvm::json::Object region;
+                        region["kind"] = "tail";
+                        region["offset_bytes"] = previousEnd;
+                        region["size_bytes"] = tailPadding;
+                        paddingRegions.push_back(std::move(region));
+                    }
+
+                    item["padding_analysis_status"] = "available";
+                    item["internal_padding_bytes"] = internalPadding;
+                    item["tail_padding_bytes"] = tailPadding;
+                    item["total_padding_bytes"] =
+                        internalPadding + tailPadding;
+                    item["padding_regions"] =
+                        std::move(paddingRegions);
+                }
+            }
         }
 
         item["location"] = sourceLocation(
@@ -253,6 +379,24 @@ public:
         item["is_pointer"] = type->isPointerType();
         item["is_reference"] = type->isReferenceType();
 
+        // Compiler-derived declared type size and alignment.
+        // These values follow the active Clang target and ABI.
+        if (!type->isIncompleteType() &&
+            !type->isDependentType() &&
+            !type->isVariablyModifiedType()) {
+            const auto typeInfo = context.getTypeInfoInChars(type);
+
+            item["type_size_bytes"] = static_cast<int64_t>(
+                typeInfo.Width.getQuantity()
+            );
+
+            item["type_alignment_bytes"] = static_cast<int64_t>(
+                typeInfo.Align.getQuantity()
+            );
+
+            item["type_layout_source"] = "clang_target_abi";
+        }
+
         const auto* parentRecord =
             llvm::dyn_cast<clang::RecordDecl>(
                 declaration->getParent()
@@ -363,6 +507,182 @@ public:
         }
 
         Fields.push_back(std::move(item));
+        return true;
+    }
+
+    bool TraverseFunctionDecl(clang::FunctionDecl* declaration) {
+        if (!declaration) {
+            return clang::RecursiveASTVisitor<MemoraVisitor>::
+                TraverseFunctionDecl(declaration);
+        }
+
+        const std::string previousFunction = currentFunctionName;
+        const std::string previousFunctionKey = currentFunctionKey;
+        const std::int64_t previousLoopDepth = currentLoopDepth;
+
+        currentFunctionName = declaration->getQualifiedNameAsString();
+        currentFunctionKey = sourceKey(declaration->getLocation());
+        currentLoopDepth = 0;
+
+        const bool result =
+            clang::RecursiveASTVisitor<MemoraVisitor>::
+                TraverseFunctionDecl(declaration);
+
+        if (declaration->doesThisDeclarationHaveABody() &&
+            !sourceManager.isInSystemHeader(
+                sourceManager.getExpansionLoc(declaration->getLocation()))) {
+
+            const auto& metrics = currentComplexity();
+
+            llvm::json::Object item;
+            item["function"] = currentFunctionName;
+            item["function_key"] = currentFunctionKey;
+            item["location"] = sourceLocation(
+                declaration->getLocation(), sourceManager
+            );
+
+            item["loop_count"] = metrics.loopCount;
+            item["for_loop_count"] = metrics.forLoopCount;
+            item["while_loop_count"] = metrics.whileLoopCount;
+            item["do_while_loop_count"] = metrics.doWhileLoopCount;
+            item["range_for_loop_count"] = metrics.rangeForLoopCount;
+            item["maximum_loop_nesting_depth"] =
+                metrics.maximumLoopNestingDepth;
+
+            item["if_statement_count"] = metrics.ifStatementCount;
+            item["switch_statement_count"] =
+                metrics.switchStatementCount;
+            item["conditional_operator_count"] =
+                metrics.conditionalOperatorCount;
+            item["case_label_count"] = metrics.caseLabelCount;
+            item["default_label_count"] = metrics.defaultLabelCount;
+
+            std::string loopPattern = "no_loop_pattern";
+
+            if (metrics.maximumLoopNestingDepth == 1)
+                loopPattern = "single_level_loop_pattern";
+            else if (metrics.maximumLoopNestingDepth >= 2)
+                loopPattern = "nested_loop_pattern";
+
+            item["loop_pattern"] = loopPattern;
+
+            item["evidence"] = "static_ast";
+            item["runtime_confirmed"] = false;
+            item["analysis_scope"] = "function_body_ast";
+
+            item["complexity_limitation"] =
+                "Loop nesting is a structural signal, not a proven "
+                "Big-O complexity result. Input bounds, loop conditions, "
+                "early exits, and runtime behavior are not established.";
+
+            FunctionComplexity.push_back(std::move(item));
+        }
+
+        currentFunctionName = previousFunction;
+        currentFunctionKey = previousFunctionKey;
+        currentLoopDepth = previousLoopDepth;
+
+        return result;
+    }
+
+    bool TraverseForStmt(clang::ForStmt* statement) {
+        if (!statement)
+            return clang::RecursiveASTVisitor<MemoraVisitor>::
+                TraverseForStmt(statement);
+
+        ++currentLoopDepth;
+        const bool result =
+            clang::RecursiveASTVisitor<MemoraVisitor>::
+                TraverseForStmt(statement);
+        --currentLoopDepth;
+        return result;
+    }
+
+    bool TraverseWhileStmt(clang::WhileStmt* statement) {
+        if (!statement)
+            return clang::RecursiveASTVisitor<MemoraVisitor>::
+                TraverseWhileStmt(statement);
+
+        ++currentLoopDepth;
+        const bool result =
+            clang::RecursiveASTVisitor<MemoraVisitor>::
+                TraverseWhileStmt(statement);
+        --currentLoopDepth;
+        return result;
+    }
+
+    bool TraverseDoStmt(clang::DoStmt* statement) {
+        if (!statement)
+            return clang::RecursiveASTVisitor<MemoraVisitor>::
+                TraverseDoStmt(statement);
+
+        ++currentLoopDepth;
+        const bool result =
+            clang::RecursiveASTVisitor<MemoraVisitor>::
+                TraverseDoStmt(statement);
+        --currentLoopDepth;
+        return result;
+    }
+
+    bool TraverseCXXForRangeStmt(clang::CXXForRangeStmt* statement) {
+        if (!statement)
+            return clang::RecursiveASTVisitor<MemoraVisitor>::
+                TraverseCXXForRangeStmt(statement);
+
+        ++currentLoopDepth;
+        const bool result =
+            clang::RecursiveASTVisitor<MemoraVisitor>::
+                TraverseCXXForRangeStmt(statement);
+        --currentLoopDepth;
+        return result;
+    }
+
+    bool VisitForStmt(clang::ForStmt*) {
+        ++currentComplexity().forLoopCount;
+        recordLoop();
+        return true;
+    }
+
+    bool VisitWhileStmt(clang::WhileStmt*) {
+        ++currentComplexity().whileLoopCount;
+        recordLoop();
+        return true;
+    }
+
+    bool VisitDoStmt(clang::DoStmt*) {
+        ++currentComplexity().doWhileLoopCount;
+        recordLoop();
+        return true;
+    }
+
+    bool VisitCXXForRangeStmt(clang::CXXForRangeStmt*) {
+        ++currentComplexity().rangeForLoopCount;
+        recordLoop();
+        return true;
+    }
+
+    bool VisitIfStmt(clang::IfStmt*) {
+        ++currentComplexity().ifStatementCount;
+        return true;
+    }
+
+    bool VisitSwitchStmt(clang::SwitchStmt*) {
+        ++currentComplexity().switchStatementCount;
+        return true;
+    }
+
+    bool VisitConditionalOperator(clang::ConditionalOperator*) {
+        ++currentComplexity().conditionalOperatorCount;
+        return true;
+    }
+
+    bool VisitCaseStmt(clang::CaseStmt*) {
+        ++currentComplexity().caseLabelCount;
+        return true;
+    }
+
+    bool VisitDefaultStmt(clang::DefaultStmt*) {
+        ++currentComplexity().defaultLabelCount;
         return true;
     }
 
@@ -533,6 +853,30 @@ public:
         item["type"] = type.getAsString();
         item["is_pointer"] = type->isPointerType();
         item["is_reference"] = type->isReferenceType();
+        if (declaration->hasInit()) {
+            const clang::Expr* initializer =
+                declaration->getInit()->IgnoreParenImpCasts();
+
+            bool isAllocation = llvm::isa<clang::CXXNewExpr>(initializer);
+
+            if (const auto* call =
+                    llvm::dyn_cast<clang::CallExpr>(initializer)) {
+                const clang::FunctionDecl* callee = call->getDirectCallee();
+
+                if (callee) {
+                    const std::string name = callee->getNameAsString();
+                    isAllocation = name == "malloc" ||
+                        name == "calloc" || name == "realloc";
+                }
+            }
+
+            if (isAllocation) {
+                AllocationOwnerByLocation[sourceKey(
+                    initializer->getExprLoc()
+                )] = declaration->getNameAsString();
+            }
+        }
+
         item["is_global"] = declaration->hasGlobalStorage();
         item["location"] = sourceLocation(
             declaration->getLocation(), sourceManager
@@ -542,7 +886,238 @@ public:
         return true;
     }
 
+    bool VisitCXXNewExpr(clang::CXXNewExpr* expression) {
+        addAllocationEvent(
+            expression,
+            expression->isArray() ? "new_array" : "new",
+            "cxx",
+            expression->getAllocatedType().getAsString()
+        );
+        return true;
+    }
+
+    bool VisitCXXDeleteExpr(clang::CXXDeleteExpr* expression) {
+        std::string releasedVariable;
+
+        const clang::Expr* argument =
+            expression->getArgument()->IgnoreParenImpCasts();
+
+        while (const auto* cast =
+                   llvm::dyn_cast<clang::CastExpr>(argument)) {
+            argument = cast->getSubExpr()->IgnoreParenImpCasts();
+        }
+
+        if (const auto* reference =
+                llvm::dyn_cast<clang::DeclRefExpr>(argument)) {
+            releasedVariable = reference->getDecl()->getNameAsString();
+        }
+
+        addAllocationEvent(
+            expression,
+            expression->isArrayForm() ? "delete_array" : "delete",
+            "cxx",
+            "",
+            releasedVariable
+        );
+        return true;
+    }
+
+    bool VisitBinaryOperator(clang::BinaryOperator* expression) {
+        if (!expression || !expression->isAssignmentOp())
+            return true;
+
+        const auto* lhs = llvm::dyn_cast<clang::DeclRefExpr>(
+            expression->getLHS()->IgnoreParenImpCasts()
+        );
+
+        if (!lhs)
+            return true;
+
+        const clang::Expr* rhs =
+            expression->getRHS()->IgnoreParenImpCasts();
+
+        bool isAllocation = llvm::isa<clang::CXXNewExpr>(rhs);
+
+        if (const auto* call = llvm::dyn_cast<clang::CallExpr>(rhs)) {
+            const clang::FunctionDecl* callee = call->getDirectCallee();
+
+            if (callee) {
+                const std::string name = callee->getNameAsString();
+                isAllocation = name == "malloc" ||
+                    name == "calloc" || name == "realloc";
+            }
+        }
+
+        if (isAllocation) {
+            AllocationOwnerByLocation[sourceKey(rhs->getExprLoc())] =
+                lhs->getDecl()->getNameAsString();
+        }
+
+        return true;
+    }
+
+    bool VisitCallExpr(clang::CallExpr* expression) {
+
+        // Record statically resolvable caller-to-callee relationships.
+        if (const auto* directCallee = expression->getDirectCallee()) {
+            if (!currentFunctionName.empty()) {
+                llvm::json::Object callEdge;
+
+                callEdge["caller"] = currentFunctionName;
+                callEdge["callee"] =
+                    directCallee->getQualifiedNameAsString();
+
+                const auto& sourceManager = context.getSourceManager();
+                auto presumedLocation =
+                    sourceManager.getPresumedLoc(expression->getExprLoc());
+
+                if (presumedLocation.isValid()) {
+                    callEdge["file"] =
+                        std::string(presumedLocation.getFilename());
+                    callEdge["line"] =
+                        static_cast<std::int64_t>(presumedLocation.getLine());
+                    callEdge["column"] =
+                        static_cast<std::int64_t>(presumedLocation.getColumn());
+                }
+
+                callEdge["evidence"] = "static_ast";
+                callEdge["runtime_confirmed"] = false;
+
+                FunctionCallEdges.push_back(std::move(callEdge));
+            }
+        }
+
+
+        const clang::FunctionDecl* callee = expression->getDirectCallee();
+        if (!callee)
+            return true;
+
+        const std::string name = callee->getNameAsString();
+
+        if (name == "malloc" || name == "calloc" ||
+            name == "realloc" || name == "free") {
+            std::string releasedVariable;
+
+            if (name == "free" && expression->getNumArgs() > 0) {
+                const clang::Expr* argument =
+                    expression->getArg(0)->IgnoreParenImpCasts();
+
+                while (const auto* cast =
+                           llvm::dyn_cast<clang::CastExpr>(argument)) {
+                    argument = cast->getSubExpr()->IgnoreParenImpCasts();
+                }
+
+                if (const auto* reference =
+                        llvm::dyn_cast<clang::DeclRefExpr>(argument)) {
+                    releasedVariable =
+                        reference->getDecl()->getNameAsString();
+                }
+            }
+
+            addAllocationEvent(
+                expression,
+                name,
+                "c_heap",
+                "",
+                releasedVariable
+            );
+        }
+
+        return true;
+    }
+
 private:
+    void addAllocationEvent(
+        const clang::Expr* expression,
+        const std::string& operation,
+        const std::string& family,
+        const std::string& allocatedType,
+        const std::string& releasedVariable = "") {
+
+        if (!expression)
+            return;
+
+        const clang::SourceLocation location =
+            expression->getExprLoc();
+
+        if (location.isInvalid() ||
+            sourceManager.isInSystemHeader(
+                sourceManager.getExpansionLoc(location))) {
+            return;
+        }
+
+        if (!SeenAllocationEvents.insert(sourceKey(location)).second)
+            return;
+
+        llvm::json::Object event;
+        event["operation"] = operation;
+        event["family"] = family;
+        event["allocated_type"] = allocatedType;
+        event["function"] = currentFunctionName;
+        event["location"] = sourceLocation(location, sourceManager);
+        event["evidence"] = "static_ast";
+
+        const auto owner = AllocationOwnerByLocation.find(
+            sourceKey(location)
+        );
+
+        if (owner != AllocationOwnerByLocation.end())
+            event["owner_variable"] = owner->second;
+
+        if (!releasedVariable.empty())
+            event["released_variable"] = releasedVariable;
+
+        const auto sourceText = clang::Lexer::getSourceText(
+            clang::CharSourceRange::getTokenRange(
+                expression->getSourceRange()
+            ),
+            sourceManager,
+            context.getLangOpts()
+        );
+
+        if (!sourceText.empty())
+            event["expression"] = sourceText.str();
+
+        AllocationEvents.push_back(std::move(event));
+    }
+
+    struct FunctionComplexityMetrics {
+        std::int64_t loopCount = 0;
+        std::int64_t forLoopCount = 0;
+        std::int64_t whileLoopCount = 0;
+        std::int64_t doWhileLoopCount = 0;
+        std::int64_t rangeForLoopCount = 0;
+        std::int64_t ifStatementCount = 0;
+        std::int64_t switchStatementCount = 0;
+        std::int64_t conditionalOperatorCount = 0;
+        std::int64_t caseLabelCount = 0;
+        std::int64_t defaultLabelCount = 0;
+        std::int64_t maximumLoopNestingDepth = 0;
+    };
+
+    std::map<std::string, FunctionComplexityMetrics>
+        functionComplexityMetrics;
+
+    std::string currentFunctionName;
+    std::string currentFunctionKey;
+    std::int64_t currentLoopDepth = 0;
+
+    FunctionComplexityMetrics& currentComplexity() {
+        return functionComplexityMetrics[currentFunctionKey];
+    }
+
+    void recordLoop() {
+        auto& metrics = currentComplexity();
+        ++metrics.loopCount;
+
+        metrics.maximumLoopNestingDepth = std::max(
+            metrics.maximumLoopNestingDepth,
+            currentLoopDepth
+        );
+    }
+    std::unordered_map<std::string, std::string>
+        AllocationOwnerByLocation;
+
     std::string sourceKey(clang::SourceLocation location) const {
         location = sourceManager.getSpellingLoc(location);
 
@@ -642,9 +1217,261 @@ public:
 
 } // namespace
 
+
+
+llvm::json::Array analyzeAllocationLifetimes() {
+    struct ActiveAllocation {
+        std::string operation;
+        std::string family;
+        const llvm::json::Object* event;
+    };
+
+    llvm::json::Array warnings;
+    std::unordered_map<std::string, ActiveAllocation> active;
+    std::unordered_map<std::string, const llvm::json::Object*>
+        previouslyReleased;
+
+    auto copyLocation = [](
+        llvm::json::Object& destination,
+        const llvm::json::Object& event,
+        const std::string& field) {
+
+        const auto* location = event.getObject("location");
+        if (!location)
+            return;
+
+        llvm::json::Object copied;
+
+        if (auto file = location->getString("file"))
+            copied["file"] = file->str();
+
+        if (auto line = location->getInteger("line"))
+            copied["line"] = *line;
+
+        if (auto column = location->getInteger("column"))
+            copied["column"] = *column;
+
+        destination[field] = std::move(copied);
+    };
+
+    auto addWarning = [&](
+        const std::string& kind,
+        const std::string& message,
+        const llvm::json::Object& event,
+        const std::string& variable,
+        const std::string& relatedOperation,
+        const llvm::json::Object* relatedEvent = nullptr) {
+
+        llvm::json::Object warning;
+
+        warning["kind"] = kind;
+        warning["severity"] = "warning";
+        warning["message"] = message;
+        warning["variable"] = variable;
+        warning["evidence"] = "static_ast";
+        warning["runtime_confirmed"] = false;
+
+        if (kind == "potential_unreleased_allocation") {
+            warning["confidence"] = "low";
+            warning["explanation"] =
+                "An allocation was observed, but no matching release was found in the analyzed function. The pointer may be released through another function, alias, or control-flow path.";
+            warning["recommendation"] =
+                "Trace all ownership paths and ensure the allocation is released on every applicable execution path. Consider RAII containers or smart pointers in C++.";
+            warning["analysis_limitation"] =
+                "This finding does not track aliases, interprocedural ownership, or all control-flow paths.";
+        } else if (kind == "allocator_mismatch") {
+            warning["confidence"] = "high";
+            warning["explanation"] =
+                "The observed allocation and release forms do not match. C++ new must pair with delete, new[] with delete[], and C heap allocation with free.";
+            warning["recommendation"] =
+                "Use the matching release operation: new/delete, new[]/delete[], or malloc-family/free.";
+            warning["analysis_limitation"] =
+                "The finding is based on statically observed operations and does not prove that this path executes at runtime.";
+        } else if (kind == "pointer_reassigned_before_release") {
+            warning["confidence"] = "medium";
+            warning["explanation"] =
+                "The pointer receives another allocation while an earlier allocation associated with that variable is still tracked.";
+            warning["recommendation"] =
+                "Release or transfer ownership of the previous allocation before overwriting the pointer. Consider using an owning smart pointer or container.";
+            warning["analysis_limitation"] =
+                "Pointer aliases, ownership transfers, and branch-sensitive control flow are not fully modeled.";
+        } else if (kind == "double_release") {
+            warning["confidence"] = "medium";
+            warning["explanation"] =
+                "A release operation was observed after an earlier release of the same tracked variable, with no intervening allocation detected.";
+            warning["recommendation"] =
+                "Ensure each allocation is released only once. Reset or transfer the pointer after release and review all ownership paths.";
+            warning["analysis_limitation"] =
+                "Alias analysis and path-sensitive execution analysis are not performed.";
+        }
+
+        if (auto function = event.getString("function"))
+            warning["function"] = function->str();
+
+        copyLocation(warning, event, "location");
+
+        if (!relatedOperation.empty())
+            warning["related_operation"] = relatedOperation;
+
+        if (relatedEvent)
+            copyLocation(warning, *relatedEvent, "related_location");
+
+        warnings.push_back(std::move(warning));
+    };
+
+    for (const auto& value : AllocationEvents) {
+        const auto* event = value.getAsObject();
+        if (!event)
+            continue;
+
+        auto operationValue = event->getString("operation");
+        auto familyValue = event->getString("family");
+        auto functionValue = event->getString("function");
+        const auto* location = event->getObject("location");
+
+        if (!operationValue || !familyValue ||
+            !functionValue || !location)
+            continue;
+
+        auto fileValue = location->getString("file");
+        if (!fileValue)
+            continue;
+
+        const std::string operation = operationValue->str();
+        const std::string family = familyValue->str();
+        const std::string function = functionValue->str();
+        const std::string file = fileValue->str();
+
+        auto ownerValue = event->getString("owner_variable");
+        auto releasedValue = event->getString("released_variable");
+
+        const std::string variable =
+            ownerValue ? ownerValue->str() : "";
+
+        const std::string key =
+            file + "|" + function + "|" + variable;
+
+        // realloc updates the tracked allocation for its destination.
+        if (operation == "realloc" && ownerValue) {
+            active[key] = {"realloc", family, event};
+            previouslyReleased.erase(key);
+            continue;
+        }
+
+        const bool isAllocation =
+            operation == "new" ||
+            operation == "new_array" ||
+            operation == "malloc" ||
+            operation == "calloc";
+
+        if (isAllocation && ownerValue) {
+            previouslyReleased.erase(key);
+
+            auto previous = active.find(key);
+
+            if (previous != active.end()) {
+                addWarning(
+                    "pointer_reassigned_before_release",
+                    "Pointer is assigned a new allocation before its previous allocation is released.",
+                    *event,
+                    variable,
+                    previous->second.operation,
+                    previous->second.event
+                );
+            }
+
+            active[key] = {operation, family, event};
+            continue;
+        }
+
+        const bool isRelease =
+            operation == "delete" ||
+            operation == "delete_array" ||
+            operation == "free";
+
+        if (!isRelease || !releasedValue)
+            continue;
+
+        const std::string releasedVariable = releasedValue->str();
+        const std::string releaseKey =
+            file + "|" + function + "|" + releasedVariable;
+
+        auto allocation = active.find(releaseKey);
+
+        if (allocation == active.end()) {
+            auto previousRelease = previouslyReleased.find(releaseKey);
+
+            if (previousRelease != previouslyReleased.end()) {
+                addWarning(
+                    "double_release",
+                    "Pointer appears to be released more than once without a new allocation.",
+                    *event,
+                    releasedVariable,
+                    operation,
+                    previousRelease->second
+                );
+            }
+
+            continue;
+        }
+
+        const std::string allocatedBy = allocation->second.operation;
+        const llvm::json::Object* allocationEvent =
+            allocation->second.event;
+
+        const bool compatible =
+            (allocatedBy == "new" && operation == "delete") ||
+            (allocatedBy == "new_array" &&
+                operation == "delete_array") ||
+            ((allocatedBy == "malloc" ||
+              allocatedBy == "calloc" ||
+              allocatedBy == "realloc") &&
+                operation == "free");
+
+        if (!compatible) {
+            addWarning(
+                "allocator_mismatch",
+                "Allocation and release operations use incompatible allocator families or forms.",
+                *event,
+                releasedVariable,
+                allocatedBy,
+                allocationEvent
+            );
+
+            active.erase(allocation);
+            previouslyReleased[releaseKey] = event;
+            continue;
+        }
+
+        active.erase(allocation);
+        previouslyReleased[releaseKey] = event;
+    }
+
+    for (const auto& entry : active) {
+        const auto& allocation = entry.second;
+        const auto* event = allocation.event;
+
+        if (!event)
+            continue;
+
+        auto owner = event->getString("owner_variable");
+
+        addWarning(
+            "potential_unreleased_allocation",
+            "Allocation has no matching release in the analyzed function. This is a potential leak, not proof of a runtime leak.",
+            *event,
+            owner ? owner->str() : "",
+            allocation.operation
+        );
+    }
+
+    return warnings;
+}
+
 int main(int argc, const char** argv) {
 
     std::string compdbDirectory;
+    std::string projectDirectory;
     std::vector<std::string> sourceFiles;
     std::string graphJsonOutput;
     std::string graphDotOutput;
@@ -674,6 +1501,15 @@ int main(int argc, const char** argv) {
                 << "  --graph-depth <number>\n"
                 << "  --graph-direction <incoming|outgoing|both>\n";
             return 0;
+        }
+
+        if (argument == "--project") {
+            if (i + 1 >= argc || !projectDirectory.empty()) {
+                std::cerr << "Error: --project requires a directory.\\n";
+                return 1;
+            }
+            projectDirectory = argv[++i];
+            continue;
         }
 
         if (argument == "--compdb") {
@@ -859,6 +1695,59 @@ int main(int argc, const char** argv) {
         return 1;
     }
 
+    // Discover translation units throughout a complete project.
+    if (!projectDirectory.empty()) {
+        namespace fs = std::filesystem;
+        std::error_code error;
+        fs::path root = fs::absolute(projectDirectory, error);
+
+        if (error || !fs::is_directory(root)) {
+            std::cerr << "Error: invalid project directory: "
+                      << projectDirectory << "\\n";
+            return 1;
+        }
+
+        const std::set<std::string> extensions = {
+            ".c", ".cc", ".cpp", ".cxx", ".C", ".m", ".mm"
+        };
+        const std::set<std::string> excluded = {
+            ".git", ".venv", "venv", "build", "dist",
+            "node_modules", "__pycache__", ".pytest_cache",
+            "tests", "test", "testing"
+        };
+
+        std::set<std::string> discovered;
+
+        fs::recursive_directory_iterator it(
+            root, fs::directory_options::skip_permission_denied, error
+        );
+        fs::recursive_directory_iterator end;
+
+        while (it != end) {
+            if (it->is_directory(error)) {
+                if (excluded.count(it->path().filename().string()))
+                    it.disable_recursion_pending();
+            } else if (it->is_regular_file(error) &&
+                       extensions.count(it->path().extension().string())) {
+                discovered.insert(fs::absolute(it->path()).string());
+            }
+
+            error.clear();
+            it.increment(error);
+            if (error) error.clear();
+        }
+
+        sourceFiles.assign(discovered.begin(), discovered.end());
+
+        if (sourceFiles.empty()) {
+            std::cerr << "Error: no C/C++ source files found.\\n";
+            return 1;
+        }
+
+        llvm::errs() << "Memora discovered " << sourceFiles.size()
+                     << " C/C++ source files.\\n";
+    }
+
     if (sourceFiles.empty()) {
         std::cerr
             << "Usage: memora_analyze [--compdb build-dir] "
@@ -889,6 +1778,62 @@ int main(int argc, const char** argv) {
             std::make_unique<clang::tooling::FixedCompilationDatabase>(
                 ".", std::vector<std::string>{"-std=c++17"}
             );
+    }
+
+
+    // When a compilation database is supplied, analyze only translation
+    // units that have real compiler commands in that database.
+    if (!projectDirectory.empty() && !compdbDirectory.empty()) {
+        namespace fs = std::filesystem;
+
+        std::error_code pathError;
+        fs::path root = fs::weakly_canonical(projectDirectory, pathError);
+        if (pathError) {
+            std::cerr << "Could not resolve project directory.\n";
+            return 1;
+        }
+
+        std::set<std::string> configuredFiles;
+
+        for (const auto& file : compilationDatabase->getAllFiles()) {
+            fs::path absoluteFile = fs::weakly_canonical(file, pathError);
+            if (pathError) {
+                pathError.clear();
+                continue;
+            }
+
+            fs::path relative = absoluteFile.lexically_relative(root);
+            if (relative.empty() || relative.is_absolute() ||
+                *relative.begin() == "..") {
+                continue;
+            }
+
+            bool isTestFile = false;
+            for (const auto& component : relative) {
+                const std::string directory = component.string();
+                if (directory == "tests" || directory == "test" ||
+                    directory == "testing") {
+                    isTestFile = true;
+                    break;
+                }
+            }
+
+            if (!isTestFile)
+                configuredFiles.insert(absoluteFile.string());
+        }
+
+        sourceFiles.assign(configuredFiles.begin(), configuredFiles.end());
+
+        if (sourceFiles.empty()) {
+            std::cerr
+                << "Error: no project source files have compile commands in "
+                << compdbDirectory << ".\n";
+            return 1;
+        }
+
+        llvm::errs() << "Memora selected " << sourceFiles.size()
+                     << " configured translation units from the compilation "
+                        "database.\n";
     }
 
     clang::tooling::ClangTool tool(
@@ -2638,8 +3583,1583 @@ int main(int argc, const char** argv) {
     output["clang_ast_analysis"] = true;
     output["records"] = std::move(Records);
     output["fields"] = std::move(Fields);
+    output["call_graph"] = llvm::json::Value(llvm::json::Array(FunctionCallEdges));
+
+
+    // Build a normalized function call graph while preserving the
+    // original call_graph output for backward compatibility.
+    {
+        struct CallNodeInfo {
+            std::string name;
+            std::string file;
+            std::int64_t line = 0;
+            std::int64_t incoming = 0;
+            std::int64_t outgoing = 0;
+        };
+
+        std::unordered_map<std::string, CallNodeInfo> callNodes;
+        std::unordered_map<std::string, std::int64_t> edgeCounts;
+        llvm::json::Array callEdges;
+
+        auto ensureCallNode = [&](const std::string& name) -> CallNodeInfo& {
+            auto result = callNodes.emplace(name, CallNodeInfo{});
+            CallNodeInfo& node = result.first->second;
+            node.name = name;
+            return node;
+        };
+
+        for (const auto& rawEdge : FunctionCallEdges) {
+            const auto* edge = rawEdge.getAsObject();
+            if (!edge)
+                continue;
+
+            auto caller = edge->getString("caller");
+            auto callee = edge->getString("callee");
+
+            if (!caller || !callee ||
+                caller->empty() || callee->empty())
+                continue;
+
+            CallNodeInfo& callerNode = ensureCallNode(caller->str());
+            CallNodeInfo& calleeNode = ensureCallNode(callee->str());
+
+            ++callerNode.outgoing;
+            ++calleeNode.incoming;
+
+            const std::string edgeKey =
+                caller->str() + "\n" + callee->str();
+            ++edgeCounts[edgeKey];
+
+            llvm::json::Object normalizedEdge;
+            normalizedEdge["source"] = caller->str();
+            normalizedEdge["target"] = callee->str();
+            normalizedEdge["edge_type"] = "calls";
+            normalizedEdge["evidence"] = "static_ast";
+            normalizedEdge["runtime_confirmed"] = false;
+
+            if (auto file = edge->getString("file"))
+                normalizedEdge["file"] = file->str();
+            if (auto line = edge->getInteger("line"))
+                normalizedEdge["line"] = *line;
+            if (auto column = edge->getInteger("column"))
+                normalizedEdge["column"] = *column;
+
+            callEdges.push_back(std::move(normalizedEdge));
+        }
+
+
+        // Detect recursive functions and mutually recursive SCCs.
+        std::unordered_map<std::string, std::vector<std::string>> adjacency;
+        std::unordered_set<std::string> directRecursiveFunctions;
+        std::int64_t directRecursiveCallCount = 0;
+
+        for (const auto& rawEdge : callEdges) {
+            const auto* edge = rawEdge.getAsObject();
+            if (!edge)
+                continue;
+
+            auto source = edge->getString("source");
+            auto target = edge->getString("target");
+            if (!source || !target)
+                continue;
+
+            adjacency[source->str()].push_back(target->str());
+
+            if (source->str() == target->str()) {
+                directRecursiveFunctions.insert(source->str());
+                ++directRecursiveCallCount;
+            }
+        }
+
+        std::unordered_map<std::string, int> discoveryIndex;
+        std::unordered_map<std::string, int> lowLink;
+        std::unordered_set<std::string> onStack;
+        std::vector<std::string> tarjanStack;
+        std::vector<std::vector<std::string>> recursionComponents;
+        int nextDiscoveryIndex = 0;
+
+        std::function<void(const std::string&)> strongConnect;
+        strongConnect = [&](const std::string& functionName) {
+            discoveryIndex[functionName] = nextDiscoveryIndex;
+            lowLink[functionName] = nextDiscoveryIndex;
+            ++nextDiscoveryIndex;
+
+            tarjanStack.push_back(functionName);
+            onStack.insert(functionName);
+
+            for (const auto& callee : adjacency[functionName]) {
+                if (discoveryIndex.find(callee) == discoveryIndex.end()) {
+                    strongConnect(callee);
+                    lowLink[functionName] = std::min(
+                        lowLink[functionName], lowLink[callee]
+                    );
+                } else if (onStack.find(callee) != onStack.end()) {
+                    lowLink[functionName] = std::min(
+                        lowLink[functionName], discoveryIndex[callee]
+                    );
+                }
+            }
+
+            if (lowLink[functionName] != discoveryIndex[functionName])
+                return;
+
+            std::vector<std::string> component;
+            while (!tarjanStack.empty()) {
+                std::string member = tarjanStack.back();
+                tarjanStack.pop_back();
+                onStack.erase(member);
+                component.push_back(member);
+
+                if (member == functionName)
+                    break;
+            }
+
+            bool isRecursive = component.size() > 1;
+            if (!isRecursive && !component.empty()) {
+                const auto& name = component.front();
+                isRecursive =
+                    directRecursiveFunctions.find(name) !=
+                    directRecursiveFunctions.end();
+            }
+
+            if (isRecursive) {
+                std::sort(component.begin(), component.end());
+                recursionComponents.push_back(std::move(component));
+            }
+        };
+
+        for (const auto& entry : callNodes) {
+            if (discoveryIndex.find(entry.first) == discoveryIndex.end())
+                strongConnect(entry.first);
+        }
+
+        std::unordered_map<std::string, std::int64_t> recursionComponentByFunction;
+        std::unordered_set<std::string> recursiveFunctions;
+        std::int64_t mutualRecursiveComponentCount = 0;
+
+        llvm::json::Array recursionComponentArray;
+
+        for (std::size_t i = 0; i < recursionComponents.size(); ++i) {
+            const auto& component = recursionComponents[i];
+
+            llvm::json::Object componentObject;
+            componentObject["id"] = static_cast<std::int64_t>(i);
+            componentObject["kind"] =
+                component.size() > 1 ? "mutual_recursion" : "direct_recursion";
+
+            llvm::json::Array members;
+            for (const auto& member : component) {
+                members.push_back(member);
+                recursiveFunctions.insert(member);
+                recursionComponentByFunction[member] =
+                    static_cast<std::int64_t>(i);
+            }
+
+            componentObject["functions"] = std::move(members);
+            componentObject["function_count"] =
+                static_cast<std::int64_t>(component.size());
+
+            if (component.size() > 1)
+                ++mutualRecursiveComponentCount;
+
+            recursionComponentArray.push_back(std::move(componentObject));
+        }
+
+        std::int64_t recursiveFunctionCount =
+            static_cast<std::int64_t>(recursiveFunctions.size());
+
+        llvm::json::Array callNodeArray;
+        std::int64_t leafFunctions = 0;
+        std::int64_t uncalledFunctions = 0;
+        std::int64_t totalIncoming = 0;
+        std::int64_t totalOutgoing = 0;
+
+        for (auto& entry : callNodes) {
+            const CallNodeInfo& info = entry.second;
+
+            llvm::json::Object node;
+            node["id"] = info.name;
+            node["name"] = info.name;
+            node["node_type"] = "function";
+            node["incoming_call_count"] = info.incoming;
+            node["outgoing_call_count"] = info.outgoing;
+            node["is_recursive"] =
+                recursiveFunctions.find(info.name) != recursiveFunctions.end();
+
+            auto recursionComponent =
+                recursionComponentByFunction.find(info.name);
+            if (recursionComponent != recursionComponentByFunction.end())
+                node["recursion_component"] = recursionComponent->second;
+
+            node["evidence"] = "static_ast";
+            node["runtime_confirmed"] = false;
+
+            if (info.incoming == 0)
+                ++uncalledFunctions;
+            if (info.outgoing == 0)
+                ++leafFunctions;
+
+            totalIncoming += info.incoming;
+            totalOutgoing += info.outgoing;
+
+            callNodeArray.push_back(std::move(node));
+        }
+
+        // Every emitted edge must reference an emitted function node.
+        std::unordered_map<std::string, bool> knownFunctions;
+        for (const auto& entry : callNodes)
+            knownFunctions[entry.first] = true;
+
+        std::int64_t danglingCallEdges = 0;
+        for (const auto& rawEdge : callEdges) {
+            const auto* edge = rawEdge.getAsObject();
+            if (!edge)
+                continue;
+
+            auto from = edge->getString("source");
+            auto to = edge->getString("target");
+
+            if (!from || !to ||
+                knownFunctions.find(from->str()) == knownFunctions.end() ||
+                knownFunctions.find(to->str()) == knownFunctions.end()) {
+                ++danglingCallEdges;
+            }
+        }
+
+        llvm::json::Object callGraph;
+        callGraph["schema_version"] = "1.0";
+        callGraph["evidence"] = "static_ast";
+        callGraph["runtime_confirmed"] = false;
+        callGraph["node_count"] =
+            static_cast<std::int64_t>(callNodeArray.size());
+        callGraph["edge_count"] =
+            static_cast<std::int64_t>(callEdges.size());
+
+        llvm::json::Object metrics;
+        metrics["function_count"] =
+            static_cast<std::int64_t>(callNodes.size());
+        metrics["call_site_count"] =
+            static_cast<std::int64_t>(callEdges.size());
+        metrics["functions_with_no_incoming_calls"] = uncalledFunctions;
+        metrics["functions_with_no_outgoing_calls"] = leafFunctions;
+        metrics["total_incoming_calls"] = totalIncoming;
+        metrics["total_outgoing_calls"] = totalOutgoing;
+        metrics["unique_caller_callee_pairs"] =
+            static_cast<std::int64_t>(edgeCounts.size());
+        metrics["recursive_function_count"] = recursiveFunctionCount;
+        metrics["recursive_component_count"] =
+            static_cast<std::int64_t>(recursionComponents.size());
+        metrics["direct_recursive_function_count"] =
+            static_cast<std::int64_t>(directRecursiveFunctions.size());
+        metrics["direct_recursive_call_count"] = directRecursiveCallCount;
+        metrics["mutual_recursive_component_count"] =
+            mutualRecursiveComponentCount;
+
+        llvm::json::Object recursion;
+        recursion["evidence"] = "static_ast";
+        recursion["runtime_confirmed"] = false;
+        recursion["algorithm"] = "tarjan_strongly_connected_components";
+        recursion["recursive_function_count"] = recursiveFunctionCount;
+        recursion["component_count"] =
+            static_cast<std::int64_t>(recursionComponents.size());
+        recursion["direct_recursive_call_count"] = directRecursiveCallCount;
+        recursion["components"] = std::move(recursionComponentArray);
+
+        callGraph["recursion"] = std::move(recursion);
+        callGraph["metrics"] = std::move(metrics);
+
+        llvm::json::Object integrity;
+        integrity["validated"] = true;
+        integrity["valid"] = danglingCallEdges == 0;
+        integrity["dangling_edges"] = danglingCallEdges;
+        callGraph["integrity"] = std::move(integrity);
+
+        callGraph["nodes"] = std::move(callNodeArray);
+        callGraph["edges"] = std::move(callEdges);
+
+        output["function_call_graph"] = std::move(callGraph);
+    }
+
     output["functions"] = std::move(Functions);
+    output["function_complexity"] = std::move(FunctionComplexity);
     output["variables"] = std::move(Variables);
+    auto memoryWarnings = analyzeAllocationLifetimes();
+
+    std::unordered_map<std::string, std::int64_t> allocationCounts;
+    std::unordered_map<std::string, std::int64_t> releaseCounts;
+    std::unordered_map<std::string, std::int64_t> warningCounts;
+
+    std::int64_t allocationCount = 0;
+    std::int64_t releaseCount = 0;
+    std::int64_t otherEventCount = 0;
+
+    for (const auto& value : AllocationEvents) {
+        const auto* event = value.getAsObject();
+        if (!event)
+            continue;
+
+        auto operationValue = event->getString("operation");
+        if (!operationValue)
+            continue;
+
+        const std::string operation = operationValue->str();
+
+        if (operation == "new" || operation == "new_array" ||
+            operation == "malloc" || operation == "calloc") {
+            ++allocationCount;
+            ++allocationCounts[operation];
+        } else if (operation == "delete" ||
+                   operation == "delete_array" ||
+                   operation == "free") {
+            ++releaseCount;
+            ++releaseCounts[operation];
+        } else {
+            ++otherEventCount;
+        }
+    }
+
+    for (const auto& value : memoryWarnings) {
+        const auto* warning = value.getAsObject();
+        if (!warning)
+            continue;
+
+        auto kind = warning->getString("kind");
+        if (kind)
+            ++warningCounts[kind->str()];
+    }
+
+    llvm::json::Object allocationOperations;
+    for (const auto& entry : allocationCounts)
+        allocationOperations[entry.first] = entry.second;
+
+    llvm::json::Object releaseOperations;
+    for (const auto& entry : releaseCounts)
+        releaseOperations[entry.first] = entry.second;
+
+    llvm::json::Object warningCategories;
+    for (const auto& entry : warningCounts)
+        warningCategories[entry.first] = entry.second;
+
+    
+struct FunctionMemoryStats {
+    std::string file;
+    std::string function;
+    std::int64_t events = 0;
+    std::int64_t allocations = 0;
+    std::int64_t releases = 0;
+    std::int64_t otherEvents = 0;
+    std::int64_t warnings = 0;
+    std::unordered_map<std::string, std::int64_t> warningKinds;
+};
+
+std::unordered_map<std::string, FunctionMemoryStats> functionStats;
+
+auto getFunctionStats = [&](
+    const std::string& file,
+    const std::string& function) -> FunctionMemoryStats& {
+
+    const std::string key = file + "|" + function;
+    auto& stats = functionStats[key];
+    stats.file = file;
+    stats.function = function;
+    return stats;
+};
+
+for (const auto& value : AllocationEvents) {
+    const auto* event = value.getAsObject();
+    if (!event)
+        continue;
+
+    auto function = event->getString("function");
+    const auto* location = event->getObject("location");
+    if (!function || !location)
+        continue;
+
+    auto file = location->getString("file");
+    if (!file)
+        continue;
+
+    auto& stats = getFunctionStats(file->str(), function->str());
+    ++stats.events;
+
+    auto operation = event->getString("operation");
+    if (!operation)
+        continue;
+
+    const std::string op = operation->str();
+
+    if (op == "new" || op == "new_array" ||
+        op == "malloc" || op == "calloc") {
+        ++stats.allocations;
+    } else if (op == "delete" ||
+               op == "delete_array" ||
+               op == "free") {
+        ++stats.releases;
+    } else {
+        ++stats.otherEvents;
+    }
+}
+
+for (const auto& value : memoryWarnings) {
+    const auto* warning = value.getAsObject();
+    if (!warning)
+        continue;
+
+    auto function = warning->getString("function");
+    const auto* location = warning->getObject("location");
+    if (!function || !location)
+        continue;
+
+    auto file = location->getString("file");
+    if (!file)
+        continue;
+
+    auto& stats = getFunctionStats(file->str(), function->str());
+    ++stats.warnings;
+
+    auto kind = warning->getString("kind");
+    if (kind)
+        ++stats.warningKinds[kind->str()];
+}
+
+llvm::json::Array functionSummaries;
+
+for (const auto& entry : functionStats) {
+    const auto& stats = entry.second;
+
+    llvm::json::Object functionSummary;
+    functionSummary["file"] = stats.file;
+    functionSummary["function"] = stats.function;
+    functionSummary["event_count"] = stats.events;
+    functionSummary["allocation_count"] = stats.allocations;
+    functionSummary["release_count"] = stats.releases;
+    functionSummary["other_event_count"] = stats.otherEvents;
+    functionSummary["warning_count"] = stats.warnings;
+
+    llvm::json::Object categories;
+    for (const auto& category : stats.warningKinds)
+        categories[category.first] = category.second;
+
+    functionSummary["warning_categories"] = std::move(categories);
+
+    functionSummaries.push_back(std::move(functionSummary));
+}
+
+// Consolidated per-function engineering profiles.
+// Existing source arrays and graphs are read without moving or modifying them.
+{
+    struct EngineeringProfile {
+        std::string file;
+        std::string function;
+
+        bool complexityAvailable = false;
+        bool memoryAvailable = false;
+        bool callGraphObserved = false;
+
+        std::int64_t loopCount = 0;
+        std::int64_t maximumLoopDepth = 0;
+        std::int64_t ifCount = 0;
+        std::int64_t switchCount = 0;
+        std::int64_t conditionalCount = 0;
+
+        std::int64_t allocationCount = 0;
+        std::int64_t releaseCount = 0;
+        std::int64_t memoryEventCount = 0;
+        std::int64_t memoryWarningCount = 0;
+
+        std::int64_t incomingCalls = 0;
+        std::int64_t outgoingCalls = 0;
+
+        bool recursive = false;
+        std::string recursionComponent;
+    };
+
+    std::map<std::string, EngineeringProfile> profiles;
+
+    auto profileKey = [](const std::string& file,
+                         const std::string& function) {
+        return file + "|" + function;
+    };
+
+    auto getProfile = [&](const std::string& file,
+                          const std::string& function)
+        -> EngineeringProfile& {
+        auto& profile = profiles[profileKey(file, function)];
+        profile.file = file;
+        profile.function = function;
+        return profile;
+    };
+
+    auto readInteger = [](const llvm::json::Object* object,
+                          llvm::StringRef key) -> std::int64_t {
+        if (!object)
+            return 0;
+        auto value = object->getInteger(key);
+        return value ? *value : 0;
+    };
+
+    // Establish the function inventory from Clang declarations.
+    if (const auto* functions = output.getArray("functions")) {
+        for (const auto& value : *functions) {
+            const auto* function = value.getAsObject();
+            if (!function)
+                continue;
+
+            auto name = function->getString("name");
+            const auto* location = function->getObject("location");
+            auto file = location
+                ? location->getString("file")
+                : std::optional<llvm::StringRef>();
+
+            if (!name || !file)
+                continue;
+
+            getProfile(file->str(), name->str());
+        }
+    }
+
+    // Merge loop and branch metrics using the source location identity.
+    if (const auto* complexity = output.getArray("function_complexity")) {
+        for (const auto& value : *complexity) {
+            const auto* item = value.getAsObject();
+            if (!item)
+                continue;
+
+            auto name = item->getString("function");
+            const auto* location = item->getObject("location");
+            auto file = location
+                ? location->getString("file")
+                : std::optional<llvm::StringRef>();
+
+            if (!name || !file)
+                continue;
+
+            auto& profile = getProfile(file->str(), name->str());
+            profile.complexityAvailable = true;
+            profile.loopCount = readInteger(item, "loop_count");
+            profile.maximumLoopDepth =
+                readInteger(item, "maximum_loop_nesting_depth");
+            profile.ifCount = readInteger(item, "if_statement_count");
+            profile.switchCount =
+                readInteger(item, "switch_statement_count");
+            profile.conditionalCount =
+                readInteger(item, "conditional_operator_count");
+        }
+    }
+
+    // Merge function memory summaries using exact file + function keys.
+    for (const auto& value : functionSummaries) {
+        const auto* summary = value.getAsObject();
+        if (!summary)
+            continue;
+
+        auto file = summary->getString("file");
+        auto name = summary->getString("function");
+        if (!file || !name)
+            continue;
+
+        auto& profile = getProfile(file->str(), name->str());
+        profile.memoryAvailable = true;
+        profile.allocationCount =
+            readInteger(summary, "allocation_count");
+        profile.releaseCount =
+            readInteger(summary, "release_count");
+        profile.memoryEventCount =
+            readInteger(summary, "event_count");
+        profile.memoryWarningCount =
+            readInteger(summary, "warning_count");
+    }
+
+    // Call graph nodes are keyed by qualified function name. Their counts
+    // aggregate observations across analyzed translation units.
+    if (const auto* callGraph = output.getObject("function_call_graph")) {
+        if (const auto* nodes = callGraph->getArray("nodes")) {
+            for (const auto& value : *nodes) {
+                const auto* node = value.getAsObject();
+                if (!node)
+                    continue;
+
+                auto name = node->getString("name");
+                if (!name)
+                    continue;
+
+                const std::string functionName = name->str();
+
+                for (auto& entry : profiles) {
+                    auto& profile = entry.second;
+                    if (profile.function != functionName)
+                        continue;
+
+                    profile.callGraphObserved = true;
+                    profile.incomingCalls =
+                        readInteger(node, "incoming_call_count");
+                    profile.outgoingCalls =
+                        readInteger(node, "outgoing_call_count");
+
+                    auto recursive = node->getBoolean("is_recursive");
+                    profile.recursive = recursive && *recursive;
+
+                    auto component =
+                        node->getInteger("recursion_component");
+                    if (component)
+                        profile.recursionComponent =
+                            std::to_string(*component);
+                }
+            }
+        }
+    }
+
+    // Derive transparent structural risk indicators.
+    llvm::json::Array profileArray;
+    std::int64_t highRiskCount = 0;
+    std::int64_t mediumRiskCount = 0;
+    std::int64_t lowRiskCount = 0;
+
+    for (const auto& entry : profiles) {
+        const auto& profile = entry.second;
+
+        llvm::json::Object item;
+        item["file"] = profile.file;
+        item["function"] = profile.function;
+
+        llvm::json::Object execution;
+        execution["available"] = profile.callGraphObserved;
+        execution["incoming_call_count"] = profile.incomingCalls;
+        execution["outgoing_call_count"] = profile.outgoingCalls;
+        execution["is_recursive"] = profile.recursive;
+
+        if (!profile.recursionComponent.empty())
+            execution["recursion_component"] =
+                profile.recursionComponent;
+
+        execution["evidence"] = "static_ast";
+        execution["runtime_confirmed"] = false;
+        item["execution"] = std::move(execution);
+
+        llvm::json::Object complexity;
+        complexity["available"] = profile.complexityAvailable;
+        complexity["loop_count"] = profile.loopCount;
+        complexity["maximum_loop_nesting_depth"] =
+            profile.maximumLoopDepth;
+        complexity["if_statement_count"] = profile.ifCount;
+        complexity["switch_statement_count"] = profile.switchCount;
+        complexity["conditional_operator_count"] =
+            profile.conditionalCount;
+        complexity["evidence"] = "static_ast";
+        complexity["runtime_confirmed"] = false;
+        complexity["interpretation"] =
+            "Structural metrics only; these values do not prove Big-O complexity.";
+        item["complexity"] = std::move(complexity);
+
+        llvm::json::Object memory;
+        memory["available"] = profile.memoryAvailable;
+        memory["allocation_count"] = profile.allocationCount;
+        memory["release_count"] = profile.releaseCount;
+        memory["event_count"] = profile.memoryEventCount;
+        memory["warning_count"] = profile.memoryWarningCount;
+        memory["evidence"] = "static_ast";
+        memory["runtime_confirmed"] = false;
+        item["memory"] = std::move(memory);
+
+        llvm::json::Array riskFlags;
+
+        if (profile.maximumLoopDepth >= 2)
+            riskFlags.push_back("nested_loop_structure");
+
+        if (profile.recursive)
+            riskFlags.push_back("recursive_call_structure");
+
+        if (profile.memoryWarningCount > 0)
+            riskFlags.push_back("static_memory_warnings");
+
+        if (profile.allocationCount > 0)
+            riskFlags.push_back("observed_dynamic_allocations");
+
+        std::string riskLevel = "low";
+        if (profile.memoryWarningCount > 0 &&
+            (profile.maximumLoopDepth >= 2 || profile.recursive)) {
+            riskLevel = "high";
+            ++highRiskCount;
+        } else if (profile.memoryWarningCount > 0 ||
+                   profile.maximumLoopDepth >= 2 ||
+                   profile.recursive) {
+            riskLevel = "medium";
+            ++mediumRiskCount;
+        } else {
+            ++lowRiskCount;
+        }
+
+        item["risk_level"] = riskLevel;
+        item["risk_flags"] = std::move(riskFlags);
+        item["risk_interpretation"] =
+            "Heuristic prioritization based on observed static indicators; "
+            "not a probability, runtime measurement, or proof of a defect.";
+
+        item["evidence"] = "static_ast";
+        item["runtime_confirmed"] = false;
+
+        llvm::json::Object availability;
+        availability["execution"] = profile.callGraphObserved;
+        availability["complexity"] = profile.complexityAvailable;
+        availability["memory"] = profile.memoryAvailable;
+        item["availability"] = std::move(availability);
+
+        profileArray.push_back(std::move(item));
+    }
+
+    llvm::json::Object metrics;
+    metrics["profile_count"] =
+        static_cast<std::int64_t>(profileArray.size());
+    metrics["high_risk_profile_count"] = highRiskCount;
+    metrics["medium_risk_profile_count"] = mediumRiskCount;
+    metrics["low_risk_profile_count"] = lowRiskCount;
+
+    llvm::json::Object engineeringProfiles;
+    engineeringProfiles["schema_version"] = "1.0";
+    engineeringProfiles["evidence"] = "static_ast";
+    engineeringProfiles["runtime_confirmed"] = false;
+    engineeringProfiles["analysis_scope"] =
+        "Merged Clang function declarations, AST complexity metrics, "
+        "static call graph observations, and function memory summaries.";
+    engineeringProfiles["metrics"] = std::move(metrics);
+    engineeringProfiles["profiles"] = std::move(profileArray);
+
+    output["function_engineering_profiles"] =
+        std::move(engineeringProfiles);
+}
+
+// Build a function-to-memory-behavior graph from the existing
+// function summaries. Counts remain static AST observations.
+{
+    llvm::json::Array functionMemoryNodes;
+    llvm::json::Array functionMemoryEdges;
+
+    std::int64_t functionCount = 0;
+    std::int64_t activityNodeCount = 0;
+    std::int64_t allocationTotal = 0;
+    std::int64_t releaseTotal = 0;
+    std::int64_t warningTotal = 0;
+    std::int64_t functionsWithWarnings = 0;
+    std::int64_t functionsWithAllocations = 0;
+
+    std::unordered_map<std::string, bool> functionNodeIds;
+    std::unordered_map<std::string, bool> activityNodeIds;
+
+    for (const auto& summaryValue : functionSummaries) {
+        const auto* summary = summaryValue.getAsObject();
+        if (!summary)
+            continue;
+
+        auto file = summary->getString("file");
+        auto function = summary->getString("function");
+
+        if (!file || !function)
+            continue;
+
+        const std::string functionId =
+            "function_memory:" + file->str() + "|" + function->str();
+
+        if (!functionNodeIds.emplace(functionId, true).second)
+            continue;
+
+        auto allocations = summary->getInteger("allocation_count");
+        auto releases = summary->getInteger("release_count");
+        auto otherEvents = summary->getInteger("other_event_count");
+        auto warnings = summary->getInteger("warning_count");
+        auto events = summary->getInteger("event_count");
+
+        const std::int64_t allocationValue = allocations ? *allocations : 0;
+        const std::int64_t releaseValue = releases ? *releases : 0;
+        const std::int64_t otherValue = otherEvents ? *otherEvents : 0;
+        const std::int64_t warningValue = warnings ? *warnings : 0;
+        const std::int64_t eventValue = events ? *events : 0;
+
+        allocationTotal += allocationValue;
+        releaseTotal += releaseValue;
+        warningTotal += warningValue;
+
+        if (allocationValue > 0)
+            ++functionsWithAllocations;
+        if (warningValue > 0)
+            ++functionsWithWarnings;
+
+        llvm::json::Object functionNode;
+        functionNode["id"] = functionId;
+        functionNode["node_type"] = "function_memory";
+        functionNode["label"] = function->str();
+        functionNode["function"] = function->str();
+        functionNode["file"] = file->str();
+        functionNode["event_count"] = eventValue;
+        functionNode["allocation_count"] = allocationValue;
+        functionNode["release_count"] = releaseValue;
+        functionNode["other_event_count"] = otherValue;
+        functionNode["warning_count"] = warningValue;
+        functionNode["evidence"] = "static_ast";
+        functionNode["runtime_confirmed"] = false;
+
+        functionMemoryNodes.push_back(std::move(functionNode));
+        ++functionCount;
+
+        auto addActivity = [&](
+            const std::string& category,
+            std::int64_t count) {
+
+            if (count <= 0)
+                return;
+
+            const std::string activityId =
+                functionId + ":activity:" + category;
+
+            if (!activityNodeIds.emplace(activityId, true).second)
+                return;
+
+            llvm::json::Object activityNode;
+            activityNode["id"] = activityId;
+            activityNode["node_type"] = "memory_activity";
+            activityNode["label"] = category;
+            activityNode["activity_type"] = category;
+            activityNode["function"] = function->str();
+            activityNode["file"] = file->str();
+            activityNode["count"] = count;
+            activityNode["evidence"] = "static_ast";
+            activityNode["runtime_confirmed"] = false;
+
+            functionMemoryNodes.push_back(std::move(activityNode));
+            ++activityNodeCount;
+
+            llvm::json::Object edge;
+            edge["id"] = functionId + "->" + activityId;
+            edge["source"] = functionId;
+            edge["target"] = activityId;
+            edge["edge_type"] = "has_memory_activity";
+            edge["activity_type"] = category;
+            edge["count"] = count;
+            edge["evidence"] = "static_ast";
+
+            functionMemoryEdges.push_back(std::move(edge));
+        };
+
+        addActivity("allocation", allocationValue);
+        addActivity("release", releaseValue);
+        addActivity("other_event", otherValue);
+        addActivity("warning", warningValue);
+
+        // Preserve individual warning categories as distinct activities.
+        if (const auto* categories =
+                summary->getObject("warning_categories")) {
+            for (const auto& category : *categories) {
+                auto count = category.second.getAsInteger();
+                if (!count || *count <= 0)
+                    continue;
+
+                addActivity(
+                    "warning:" + category.first.str(),
+                    *count
+                );
+            }
+        }
+    }
+
+    // Validate every edge against the generated node IDs.
+    std::unordered_map<std::string, bool> allNodeIds =
+        functionNodeIds;
+
+    for (const auto& entry : activityNodeIds)
+        allNodeIds.emplace(entry.first, true);
+
+    std::int64_t danglingEdges = 0;
+
+    for (const auto& edgeValue : functionMemoryEdges) {
+        const auto* edge = edgeValue.getAsObject();
+        if (!edge)
+            continue;
+
+        auto source = edge->getString("source");
+        auto target = edge->getString("target");
+
+        if (!source || !target ||
+            allNodeIds.find(source->str()) == allNodeIds.end() ||
+            allNodeIds.find(target->str()) == allNodeIds.end()) {
+            ++danglingEdges;
+        }
+    }
+
+    llvm::json::Object metrics;
+    metrics["function_count"] = functionCount;
+    metrics["activity_node_count"] = activityNodeCount;
+    metrics["allocation_count"] = allocationTotal;
+    metrics["release_count"] = releaseTotal;
+    metrics["warning_count"] = warningTotal;
+    metrics["functions_with_allocations"] = functionsWithAllocations;
+    metrics["functions_with_warnings"] = functionsWithWarnings;
+
+    llvm::json::Object integrity;
+    integrity["validated"] = true;
+    integrity["valid"] = danglingEdges == 0;
+    integrity["dangling_edges"] = danglingEdges;
+    integrity["unique_node_ids"] =
+        static_cast<std::int64_t>(allNodeIds.size());
+
+    llvm::json::Object graph;
+    graph["schema_version"] = "1.0";
+    graph["evidence"] = "static_ast";
+    graph["runtime_confirmed"] = false;
+    graph["node_count"] =
+        static_cast<std::int64_t>(functionMemoryNodes.size());
+    graph["edge_count"] =
+        static_cast<std::int64_t>(functionMemoryEdges.size());
+    graph["metrics"] = std::move(metrics);
+    graph["integrity"] = std::move(integrity);
+    graph["nodes"] = std::move(functionMemoryNodes);
+    graph["edges"] = std::move(functionMemoryEdges);
+
+    output["function_memory_graph"] = std::move(graph);
+}
+
+
+// Combined function-call and memory-behavior graph.
+// Original graphs remain unchanged. IDs are namespaced to avoid collisions.
+{
+    llvm::json::Array combinedNodes;
+    llvm::json::Array combinedEdges;
+
+    std::unordered_map<std::string, bool> combinedNodeIds;
+    std::unordered_map<std::string, std::string> callNodeIds;
+    std::unordered_map<std::string, std::vector<std::string>> memoryNodesByName;
+    std::unordered_map<std::string, std::string> memoryIdMap;
+
+    std::int64_t callNodeCount = 0;
+    std::int64_t memoryNodeCount = 0;
+    std::int64_t callEdgeCount = 0;
+    std::int64_t memoryEdgeCount = 0;
+    std::int64_t memoryProfileLinks = 0;
+    std::int64_t ambiguousFunctionMatches = 0;
+    std::int64_t unresolvedFunctionMatches = 0;
+
+    auto addNodeId = [&](const std::string& id) {
+        return combinedNodeIds.emplace(id, true).second;
+    };
+
+    const auto* callGraph = output.getObject("function_call_graph");
+    const auto* memoryGraph = output.getObject("function_memory_graph");
+
+    // Copy call graph function nodes using namespaced IDs.
+    if (callGraph) {
+        if (const auto* nodes = callGraph->getArray("nodes")) {
+            for (const auto& value : *nodes) {
+                const auto* source = value.getAsObject();
+                if (!source)
+                    continue;
+
+                auto name = source->getString("name");
+                if (!name)
+                    continue;
+
+                const std::string functionName = name->str();
+                const std::string id = "call_function:" + functionName;
+
+                if (!addNodeId(id))
+                    continue;
+
+                callNodeIds[functionName] = id;
+
+                llvm::json::Object node;
+                node["id"] = id;
+                node["node_type"] = "call_function";
+                node["name"] = functionName;
+                node["label"] = functionName;
+                node["evidence"] = "static_ast";
+                node["runtime_confirmed"] = false;
+
+                if (auto count = source->getInteger("incoming_call_count"))
+                    node["incoming_call_count"] = *count;
+                if (auto count = source->getInteger("outgoing_call_count"))
+                    node["outgoing_call_count"] = *count;
+
+                combinedNodes.push_back(std::move(node));
+                ++callNodeCount;
+            }
+        }
+    }
+
+    // Copy memory graph nodes and build an old-ID to new-ID mapping.
+    if (memoryGraph) {
+        if (const auto* nodes = memoryGraph->getArray("nodes")) {
+            for (const auto& value : *nodes) {
+                const auto* source = value.getAsObject();
+                if (!source)
+                    continue;
+
+                auto oldId = source->getString("id");
+                auto nodeType = source->getString("node_type");
+                if (!oldId || !nodeType)
+                    continue;
+
+                const std::string newId = "memory:" + oldId->str();
+                if (!addNodeId(newId))
+                    continue;
+
+                memoryIdMap[oldId->str()] = newId;
+
+                llvm::json::Object node;
+                node["id"] = newId;
+                node["node_type"] = nodeType->str();
+                node["evidence"] = "static_ast";
+                node["runtime_confirmed"] = false;
+
+                for (const char* field : {
+                        "label", "function", "file", "activity_type",
+                        "count", "event_count", "allocation_count",
+                        "release_count", "other_event_count",
+                        "warning_count"}) {
+                    if (auto textValue = source->getString(field))
+                        node[field] = textValue->str();
+                    else if (auto integerValue = source->getInteger(field))
+                        node[field] = *integerValue;
+                }
+
+                if (nodeType->str() == "function_memory") {
+                    if (auto function = source->getString("function")) {
+                        memoryNodesByName[function->str()].push_back(newId);
+                    }
+                }
+
+                combinedNodes.push_back(std::move(node));
+                ++memoryNodeCount;
+            }
+        }
+    }
+
+    // Copy call edges with namespaced endpoints.
+    if (callGraph) {
+        if (const auto* edges = callGraph->getArray("edges")) {
+            for (const auto& value : *edges) {
+                const auto* source = value.getAsObject();
+                if (!source)
+                    continue;
+
+                auto from = source->getString("source");
+                auto to = source->getString("target");
+                if (!from || !to)
+                    continue;
+
+                auto mappedFrom = callNodeIds.find(from->str());
+                auto mappedTo = callNodeIds.find(to->str());
+
+                if (mappedFrom == callNodeIds.end() ||
+                    mappedTo == callNodeIds.end())
+                    continue;
+
+                llvm::json::Object edge;
+                edge["id"] = mappedFrom->second + "->" + mappedTo->second;
+                edge["source"] = mappedFrom->second;
+                edge["target"] = mappedTo->second;
+                edge["edge_type"] = "calls";
+                edge["evidence"] = "static_ast";
+                edge["runtime_confirmed"] = false;
+
+                if (auto file = source->getString("file"))
+                    edge["file"] = file->str();
+                if (auto line = source->getInteger("line"))
+                    edge["line"] = *line;
+                if (auto column = source->getInteger("column"))
+                    edge["column"] = *column;
+
+                combinedEdges.push_back(std::move(edge));
+                ++callEdgeCount;
+            }
+        }
+    }
+
+    // Copy memory graph edges after remapping their endpoints.
+    if (memoryGraph) {
+        if (const auto* edges = memoryGraph->getArray("edges")) {
+            for (const auto& value : *edges) {
+                const auto* source = value.getAsObject();
+                if (!source)
+                    continue;
+
+                auto from = source->getString("source");
+                auto to = source->getString("target");
+                if (!from || !to)
+                    continue;
+
+                auto mappedFrom = memoryIdMap.find(from->str());
+                auto mappedTo = memoryIdMap.find(to->str());
+
+                if (mappedFrom == memoryIdMap.end() ||
+                    mappedTo == memoryIdMap.end())
+                    continue;
+
+                llvm::json::Object edge;
+                edge["id"] = mappedFrom->second + "->" + mappedTo->second;
+                edge["source"] = mappedFrom->second;
+                edge["target"] = mappedTo->second;
+                edge["edge_type"] = "has_memory_activity";
+                edge["evidence"] = "static_ast";
+
+                if (auto type = source->getString("edge_type"))
+                    edge["original_edge_type"] = type->str();
+                if (auto activity = source->getString("activity_type"))
+                    edge["activity_type"] = activity->str();
+                if (auto count = source->getInteger("count"))
+                    edge["count"] = *count;
+
+                combinedEdges.push_back(std::move(edge));
+                ++memoryEdgeCount;
+            }
+        }
+    }
+
+    // Link call-graph functions to memory profiles only when the function
+    // name maps to exactly one memory function node.
+    for (const auto& entry : callNodeIds) {
+        auto memoryMatch = memoryNodesByName.find(entry.first);
+
+        if (memoryMatch == memoryNodesByName.end()) {
+            ++unresolvedFunctionMatches;
+            continue;
+        }
+
+        if (memoryMatch->second.size() != 1) {
+            ++ambiguousFunctionMatches;
+            continue;
+        }
+
+        llvm::json::Object edge;
+        edge["id"] = entry.second + "->" + memoryMatch->second.front();
+        edge["source"] = entry.second;
+        edge["target"] = memoryMatch->second.front();
+        edge["edge_type"] = "has_memory_profile";
+        edge["evidence"] = "static_ast";
+        edge["runtime_confirmed"] = false;
+
+        combinedEdges.push_back(std::move(edge));
+        ++memoryProfileLinks;
+    }
+
+    // Validate node uniqueness and every edge endpoint.
+    std::int64_t danglingEdges = 0;
+
+    for (const auto& value : combinedEdges) {
+        const auto* edge = value.getAsObject();
+        if (!edge) {
+            ++danglingEdges;
+            continue;
+        }
+
+        auto from = edge->getString("source");
+        auto to = edge->getString("target");
+
+        if (!from || !to ||
+            combinedNodeIds.find(from->str()) == combinedNodeIds.end() ||
+            combinedNodeIds.find(to->str()) == combinedNodeIds.end()) {
+            ++danglingEdges;
+        }
+    }
+
+    llvm::json::Object metrics;
+    metrics["call_function_node_count"] = callNodeCount;
+    metrics["memory_node_count"] = memoryNodeCount;
+    metrics["call_edge_count"] = callEdgeCount;
+    metrics["memory_activity_edge_count"] = memoryEdgeCount;
+    metrics["memory_profile_link_count"] = memoryProfileLinks;
+    metrics["ambiguous_function_matches"] = ambiguousFunctionMatches;
+    metrics["unresolved_function_matches"] = unresolvedFunctionMatches;
+
+    llvm::json::Object integrity;
+    integrity["validated"] = true;
+    integrity["valid"] = danglingEdges == 0;
+    integrity["dangling_edges"] = danglingEdges;
+    integrity["unique_node_count"] =
+        static_cast<std::int64_t>(combinedNodeIds.size());
+
+    llvm::json::Object graph;
+    graph["schema_version"] = "1.0";
+    graph["evidence"] = "static_ast";
+    graph["runtime_confirmed"] = false;
+    graph["node_count"] =
+        static_cast<std::int64_t>(combinedNodes.size());
+    graph["edge_count"] =
+        static_cast<std::int64_t>(combinedEdges.size());
+    graph["metrics"] = std::move(metrics);
+    graph["integrity"] = std::move(integrity);
+    graph["nodes"] = std::move(combinedNodes);
+    graph["edges"] = std::move(combinedEdges);
+
+    output["function_execution_memory_graph"] = std::move(graph);
+}
+
+llvm::json::Object memorySummary;
+    memorySummary["evidence"] = "static_ast";
+    memorySummary["runtime_confirmed"] = false;
+    memorySummary["analysis_scope"] =
+        "AST-observed allocation and release operations; static source evidence only";
+    memorySummary["total_event_count"] =
+        static_cast<std::int64_t>(AllocationEvents.size());
+    memorySummary["allocation_count"] = allocationCount;
+    memorySummary["release_count"] = releaseCount;
+    memorySummary["other_event_count"] = otherEventCount;
+    memorySummary["warning_count"] =
+        static_cast<std::int64_t>(memoryWarnings.size());
+    memorySummary["allocation_operations"] =
+        std::move(allocationOperations);
+    memorySummary["release_operations"] =
+        std::move(releaseOperations);
+    memorySummary["warning_categories"] =
+        std::move(warningCategories);
+
+    
+struct VariableMemoryStats {
+    std::string file;
+    std::string function;
+    std::string variable;
+    std::int64_t allocations = 0;
+    std::int64_t reallocations = 0;
+    std::int64_t releases = 0;
+    std::int64_t eventCount = 0;
+    std::int64_t warningCount = 0;
+    std::string status = "observed";
+    llvm::json::Array events;
+    std::unordered_map<std::string, std::int64_t> warningKinds;
+};
+
+std::unordered_map<std::string, VariableMemoryStats> variableStats;
+
+auto getVariableStats = [&](
+    const std::string& file,
+    const std::string& function,
+    const std::string& variable) -> VariableMemoryStats& {
+
+    const std::string key =
+        file + "|" + function + "|" + variable;
+
+    auto& stats = variableStats[key];
+    stats.file = file;
+    stats.function = function;
+    stats.variable = variable;
+    return stats;
+};
+
+for (const auto& value : AllocationEvents) {
+    const auto* event = value.getAsObject();
+    if (!event)
+        continue;
+
+    auto function = event->getString("function");
+    auto operation = event->getString("operation");
+    const auto* location = event->getObject("location");
+
+    if (!function || !operation || !location)
+        continue;
+
+    auto file = location->getString("file");
+    if (!file)
+        continue;
+
+    auto owner = event->getString("owner_variable");
+    auto released = event->getString("released_variable");
+
+    const bool isRelease =
+        operation->str() == "delete" ||
+        operation->str() == "delete_array" ||
+        operation->str() == "free";
+
+    const std::string variable =
+        isRelease
+            ? (released ? released->str() : "")
+            : (owner ? owner->str() : "");
+
+    if (variable.empty())
+        continue;
+
+    auto& stats = getVariableStats(
+        file->str(), function->str(), variable
+    );
+
+    ++stats.eventCount;
+
+    const std::string op = operation->str();
+    std::string role = "other";
+
+    if (op == "new" || op == "new_array" ||
+        op == "malloc" || op == "calloc") {
+        ++stats.allocations;
+        role = "allocation";
+    } else if (op == "realloc") {
+        ++stats.reallocations;
+        role = "reallocation";
+    } else if (isRelease) {
+        ++stats.releases;
+        role = "release";
+    }
+
+    llvm::json::Object detail;
+    detail["operation"] = op;
+    detail["role"] = role;
+
+    if (auto family = event->getString("family"))
+        detail["family"] = family->str();
+
+    llvm::json::Object eventLocation;
+    if (auto locationFile = location->getString("file"))
+        eventLocation["file"] = locationFile->str();
+    if (auto line = location->getInteger("line"))
+        eventLocation["line"] = *line;
+    if (auto column = location->getInteger("column"))
+        eventLocation["column"] = *column;
+
+    detail["location"] = std::move(eventLocation);
+    stats.events.push_back(std::move(detail));
+}
+
+for (const auto& value : memoryWarnings) {
+    const auto* warning = value.getAsObject();
+    if (!warning)
+        continue;
+
+    auto function = warning->getString("function");
+    auto variable = warning->getString("variable");
+    auto kind = warning->getString("kind");
+    const auto* location = warning->getObject("location");
+
+    if (!function || !variable || !kind || !location)
+        continue;
+
+    auto file = location->getString("file");
+    if (!file)
+        continue;
+
+    auto& stats = getVariableStats(
+        file->str(), function->str(), variable->str()
+    );
+
+    ++stats.warningCount;
+    ++stats.warningKinds[kind->str()];
+
+    if (kind->str() == "allocator_mismatch")
+        stats.status = "allocator_mismatch";
+    else if (kind->str() == "double_release")
+        stats.status = "double_release";
+    else if (kind->str() == "pointer_reassigned_before_release")
+        stats.status = "reassigned_before_release";
+    else if (kind->str() == "potential_unreleased_allocation" &&
+             stats.status == "observed")
+        stats.status = "potentially_unreleased";
+}
+
+llvm::json::Array variableSummaries;
+
+for (auto& entry : variableStats) {
+    auto& stats = entry.second;
+
+    if (stats.status == "observed") {
+        if (stats.allocations > 0 && stats.releases > 0)
+            stats.status = "release_observed";
+        else if (stats.allocations > 0)
+            stats.status = "no_release_observed";
+        else if (stats.releases > 0)
+            stats.status = "release_without_tracked_allocation";
+    }
+
+    llvm::json::Object warningCategories;
+    for (const auto& category : stats.warningKinds)
+        warningCategories[category.first] = category.second;
+
+    llvm::json::Object variableSummary;
+    variableSummary["file"] = stats.file;
+    variableSummary["function"] = stats.function;
+    variableSummary["variable"] = stats.variable;
+    variableSummary["status"] = stats.status;
+    variableSummary["event_count"] = stats.eventCount;
+    variableSummary["allocation_count"] = stats.allocations;
+    variableSummary["reallocation_count"] = stats.reallocations;
+    variableSummary["release_count"] = stats.releases;
+    variableSummary["warning_count"] = stats.warningCount;
+    variableSummary["warning_categories"] =
+        std::move(warningCategories);
+    variableSummary["events"] = std::move(stats.events);
+
+    variableSummaries.push_back(std::move(variableSummary));
+}
+
+
+// Build a frontend-ready graph from the variable lifecycle summaries.
+llvm::json::Array graphNodes;
+llvm::json::Array graphEdges;
+
+std::unordered_map<std::string, std::string> variableNodeIds;
+
+auto makeVariableKey = [](
+    const std::string& file,
+    const std::string& function,
+    const std::string& variable) {
+    return file + "|" + function + "|" + variable;
+};
+
+for (const auto& value : variableSummaries) {
+    const auto* variable = value.getAsObject();
+    if (!variable)
+        continue;
+
+    auto file = variable->getString("file");
+    auto function = variable->getString("function");
+    auto name = variable->getString("variable");
+    auto status = variable->getString("status");
+
+    if (!file || !function || !name)
+        continue;
+
+    const std::string key =
+        makeVariableKey(file->str(), function->str(), name->str());
+
+    const std::string variableId = "variable:" + key;
+    variableNodeIds[key] = variableId;
+
+    llvm::json::Object variableNode;
+    variableNode["id"] = variableId;
+    variableNode["node_type"] = "memory_variable";
+    variableNode["label"] = name->str();
+    variableNode["file"] = file->str();
+    variableNode["function"] = function->str();
+    variableNode["status"] = status ? status->str() : "observed";
+    variableNode["evidence"] = "static_ast";
+    graphNodes.push_back(std::move(variableNode));
+
+    const auto* events = variable->getArray("events");
+    if (!events)
+        continue;
+
+    std::int64_t eventIndex = 0;
+
+    for (const auto& eventValue : *events) {
+        const auto* event = eventValue.getAsObject();
+        if (!event)
+            continue;
+
+        auto operation = event->getString("operation");
+        auto role = event->getString("role");
+
+        if (!operation || !role)
+            continue;
+
+        const std::string eventId =
+            variableId + ":event:" + std::to_string(eventIndex++);
+
+        llvm::json::Object eventNode;
+        eventNode["id"] = eventId;
+        eventNode["node_type"] = "memory_event";
+        eventNode["label"] = operation->str();
+        eventNode["operation"] = operation->str();
+        eventNode["role"] = role->str();
+        eventNode["file"] = file->str();
+        eventNode["function"] = function->str();
+        eventNode["variable"] = name->str();
+        eventNode["evidence"] = "static_ast";
+
+        if (auto family = event->getString("family"))
+            eventNode["family"] = family->str();
+
+        if (const auto* location = event->getObject("location")) {
+            llvm::json::Object copiedLocation;
+
+            if (auto locationFile = location->getString("file"))
+                copiedLocation["file"] = locationFile->str();
+
+            if (auto line = location->getInteger("line"))
+                copiedLocation["line"] = *line;
+
+            if (auto column = location->getInteger("column"))
+                copiedLocation["column"] = *column;
+
+            eventNode["location"] = std::move(copiedLocation);
+        }
+
+        graphNodes.push_back(std::move(eventNode));
+
+        llvm::json::Object edge;
+        edge["id"] = variableId + "->" + eventId;
+        edge["source"] = variableId;
+        edge["target"] = eventId;
+        edge["edge_type"] = "has_memory_event";
+        graphEdges.push_back(std::move(edge));
+    }
+}
+
+// Attach each warning to its corresponding variable node.
+std::int64_t warningIndex = 0;
+
+for (const auto& warningValue : memoryWarnings) {
+    const auto* warning = warningValue.getAsObject();
+    if (!warning)
+        continue;
+
+    auto file = warning->getObject("location");
+    auto function = warning->getString("function");
+    auto variable = warning->getString("variable");
+    auto kind = warning->getString("kind");
+
+    if (!file || !function || !variable || !kind)
+        continue;
+
+    auto fileName = file->getString("file");
+    if (!fileName)
+        continue;
+
+    const std::string key = makeVariableKey(
+        fileName->str(), function->str(), variable->str()
+    );
+
+    auto variableEntry = variableNodeIds.find(key);
+    if (variableEntry == variableNodeIds.end())
+        continue;
+
+    const std::string warningId =
+        "memory_warning:" + std::to_string(warningIndex++);
+
+    llvm::json::Object warningNode;
+    warningNode["id"] = warningId;
+    warningNode["node_type"] = "memory_warning";
+    warningNode["label"] = kind->str();
+    warningNode["warning_kind"] = kind->str();
+    warningNode["variable"] = variable->str();
+    warningNode["function"] = function->str();
+    warningNode["file"] = fileName->str();
+    warningNode["evidence"] = "static_ast";
+
+    if (auto severity = warning->getString("severity"))
+        warningNode["severity"] = severity->str();
+
+    if (auto message = warning->getString("message"))
+        warningNode["message"] = message->str();
+
+    graphNodes.push_back(std::move(warningNode));
+
+    llvm::json::Object edge;
+    edge["id"] = variableEntry->second + "->" + warningId;
+    edge["source"] = variableEntry->second;
+    edge["target"] = warningId;
+    edge["edge_type"] = "has_memory_warning";
+    graphEdges.push_back(std::move(edge));
+}
+
+llvm::json::Object lifecycleGraph;
+lifecycleGraph["evidence"] = "static_ast";
+lifecycleGraph["runtime_confirmed"] = false;
+lifecycleGraph["node_count"] =
+    static_cast<std::int64_t>(graphNodes.size());
+lifecycleGraph["edge_count"] =
+    static_cast<std::int64_t>(graphEdges.size());
+lifecycleGraph["nodes"] = std::move(graphNodes);
+lifecycleGraph["edges"] = std::move(graphEdges);
+
+memorySummary["lifecycle_graph"] = std::move(lifecycleGraph);
+
+memorySummary["variable_summaries"] = std::move(variableSummaries);
+memorySummary["function_summaries"] = std::move(functionSummaries);
+output["memory_summary"] = std::move(memorySummary);
+    output["memory_warnings"] = std::move(memoryWarnings);
+    output["allocation_events"] = std::move(AllocationEvents);
     output["namespaces"] = std::move(Namespaces);
     output["type_nodes"] = std::move(TypeNodes);
     output["type_dependencies"] = std::move(TypeDependencies);
@@ -2652,7 +5172,499 @@ int main(int argc, const char** argv) {
     output["templates"] = std::move(Templates);
     output["compiler_configurations"] = std::move(CompilerConfigurations);
 
-    llvm::outs() << llvm::formatv(
+    
+// Unified graph: combine compiler-derived type dependencies
+// with the statically observed memory lifecycle graph.
+llvm::json::Array projectNodes;
+llvm::json::Array projectEdges;
+
+std::unordered_map<std::string, std::string> projectNodeIds;
+
+std::int64_t skippedDependencyEdges = 0;
+
+if (const auto* typeNodes = output.getArray("type_nodes")) {
+    for (const auto& value : *typeNodes) {
+        const auto* node = value.getAsObject();
+        if (!node)
+            continue;
+
+        auto id = node->getString("id");
+        auto name = node->getString("name");
+        auto kind = node->getString("kind");
+
+        if (!id || !name || !kind)
+            continue;
+
+        const std::string unifiedId = "type:" + id->str();
+        projectNodeIds[id->str()] = unifiedId;
+
+        llvm::json::Object unifiedNode;
+        unifiedNode["id"] = unifiedId;
+        unifiedNode["node_type"] = "project_type";
+        unifiedNode["label"] = name->str();
+        unifiedNode["kind"] = kind->str();
+        unifiedNode["source_graph"] = "dependency_graph";
+        unifiedNode["evidence"] = "clang_ast";
+
+        if (auto count = node->getInteger("source_file_count"))
+            unifiedNode["source_file_count"] = *count;
+
+        projectNodes.push_back(std::move(unifiedNode));
+    }
+}
+
+if (const auto* dependencies =
+        output.getArray("type_dependencies")) {
+
+    for (const auto& value : *dependencies) {
+        const auto* dependency = value.getAsObject();
+        if (!dependency)
+            continue;
+
+        auto sourceId = dependency->getString("source_type_id");
+        auto targetId = dependency->getString("target_type_id");
+        auto relationship = dependency->getString("relationship");
+
+        if (!sourceId || !targetId || !relationship)
+            continue;
+
+        auto sourceNode = projectNodeIds.find(sourceId->str());
+        auto targetNode = projectNodeIds.find(targetId->str());
+
+        if (sourceNode == projectNodeIds.end() ||
+            targetNode == projectNodeIds.end()) {
+            ++skippedDependencyEdges;
+            continue;
+        }
+
+        llvm::json::Object edge;
+        edge["id"] =
+            sourceNode->second + "->" + targetNode->second +
+            ":" + relationship->str();
+        edge["source"] = sourceNode->second;
+        edge["target"] = targetNode->second;
+        edge["edge_type"] = "type_dependency";
+        edge["relationship"] = relationship->str();
+        edge["source_graph"] = "dependency_graph";
+
+        projectEdges.push_back(std::move(edge));
+    }
+}
+
+if (const auto* memorySummary = output.getObject("memory_summary")) {
+    if (const auto* lifecycle =
+            memorySummary->getObject("lifecycle_graph")) {
+
+        std::unordered_map<std::string, std::string> memoryNodeIds;
+
+        if (const auto* nodes = lifecycle->getArray("nodes")) {
+            for (const auto& value : *nodes) {
+                const auto* node = value.getAsObject();
+                if (!node)
+                    continue;
+
+                auto id = node->getString("id");
+                auto nodeType = node->getString("node_type");
+
+                if (!id || !nodeType)
+                    continue;
+
+                const std::string unifiedId = "memory:" + id->str();
+                memoryNodeIds[id->str()] = unifiedId;
+
+                llvm::json::Object unifiedNode;
+                unifiedNode["id"] = unifiedId;
+                unifiedNode["node_type"] = nodeType->str();
+                unifiedNode["source_graph"] = "memory_lifecycle_graph";
+                unifiedNode["evidence"] = "static_ast";
+
+                const char* stringFields[] = {
+                    "label", "kind", "status", "operation",
+                    "role", "warning_kind", "severity",
+                    "message", "file", "function", "variable"
+                };
+
+                for (const char* field : stringFields) {
+                    if (auto fieldValue = node->getString(field))
+                        unifiedNode[field] = fieldValue->str();
+                }
+
+                projectNodes.push_back(std::move(unifiedNode));
+            }
+        }
+
+        if (const auto* edges = lifecycle->getArray("edges")) {
+            for (const auto& value : *edges) {
+                const auto* edge = value.getAsObject();
+                if (!edge)
+                    continue;
+
+                auto sourceId = edge->getString("source");
+                auto targetId = edge->getString("target");
+                auto edgeType = edge->getString("edge_type");
+
+                if (!sourceId || !targetId || !edgeType)
+                    continue;
+
+                auto sourceNode = memoryNodeIds.find(sourceId->str());
+                auto targetNode = memoryNodeIds.find(targetId->str());
+
+                if (sourceNode == memoryNodeIds.end() ||
+                    targetNode == memoryNodeIds.end())
+                    continue;
+
+                llvm::json::Object unifiedEdge;
+                unifiedEdge["id"] =
+                    sourceNode->second + "->" + targetNode->second;
+                unifiedEdge["source"] = sourceNode->second;
+                unifiedEdge["target"] = targetNode->second;
+                unifiedEdge["edge_type"] = edgeType->str();
+                unifiedEdge["source_graph"] = "memory_lifecycle_graph";
+
+                projectEdges.push_back(std::move(unifiedEdge));
+            }
+        }
+    }
+}
+
+
+// Add source-variable nodes and connect them to uniquely resolved types.
+auto normalizeGraphType = [](std::string type) {
+    const std::string qualifiers[] = {
+        "const ", "volatile ", "struct ", "class ", "union "
+    };
+
+    for (const auto& qualifier : qualifiers) {
+        std::size_t position = 0;
+        while ((position = type.find(qualifier, position)) !=
+               std::string::npos) {
+            type.erase(position, qualifier.size());
+        }
+    }
+
+    // Remove pointer/reference markers and array suffixes.
+    type.erase(
+        std::remove_if(type.begin(), type.end(),
+            [](unsigned char character) {
+                return character == '*' ||
+                       character == '&' ||
+                       character == ' ';
+            }),
+        type.end()
+    );
+
+    const auto arrayPosition = type.find('[');
+    if (arrayPosition != std::string::npos)
+        type.erase(arrayPosition);
+
+    return type;
+};
+
+std::unordered_map<std::string, std::vector<std::string>>
+    typeIdsByNormalizedName;
+
+for (const auto& nodeValue : projectNodes) {
+    const auto* node = nodeValue.getAsObject();
+    if (!node)
+        continue;
+
+    auto nodeType = node->getString("node_type");
+    auto label = node->getString("label");
+    auto id = node->getString("id");
+
+    if (!nodeType || !label || !id ||
+        nodeType->str() != "project_type")
+        continue;
+
+    const std::string normalized =
+        normalizeGraphType(label->str());
+
+    if (!normalized.empty())
+        typeIdsByNormalizedName[normalized].push_back(id->str());
+}
+
+struct SourceVariableNode {
+    std::string id;
+    std::string file;
+    std::string function;
+    std::string name;
+};
+
+std::vector<SourceVariableNode> sourceVariableNodes;
+std::int64_t sourceVariableIndex = 0;
+
+auto firstString = [](
+    const llvm::json::Object& object,
+    std::initializer_list<const char*> keys) -> std::string {
+
+    for (const char* key : keys) {
+        if (auto value = object.getString(key))
+            return value->str();
+    }
+
+    return "";
+};
+
+if (const auto* variables = output.getArray("variables")) {
+    for (const auto& value : *variables) {
+        const auto* variable = value.getAsObject();
+        if (!variable)
+            continue;
+
+        const std::string name =
+            firstString(*variable, {"name", "variable"});
+
+        const std::string type =
+            firstString(*variable, {"type", "type_name", "qualified_type"});
+
+        if (name.empty())
+            continue;
+
+        std::string file =
+            firstString(*variable, {"file", "source_file"});
+
+        if (const auto* location = variable->getObject("location")) {
+            if (auto locationFile = location->getString("file"))
+                file = locationFile->str();
+        }
+
+        const std::string function =
+            firstString(*variable, {"function", "function_name"});
+
+        const std::string id =
+            "source_variable:" + std::to_string(sourceVariableIndex++) +
+            ":" + file + ":" + function + ":" + name;
+
+        llvm::json::Object variableNode;
+        variableNode["id"] = id;
+        variableNode["node_type"] = "project_variable";
+        variableNode["label"] = name;
+        variableNode["name"] = name;
+        variableNode["declared_type"] = type;
+        variableNode["file"] = file;
+        variableNode["function"] = function;
+        variableNode["source_graph"] = "clang_variable_declarations";
+        variableNode["evidence"] = "clang_ast";
+
+        const std::string normalizedType =
+            normalizeGraphType(type);
+
+        std::string resolvedTypeId;
+
+        auto typeMatch = typeIdsByNormalizedName.find(normalizedType);
+
+        if (!normalizedType.empty() &&
+            typeMatch != typeIdsByNormalizedName.end() &&
+            typeMatch->second.size() == 1) {
+
+            resolvedTypeId = typeMatch->second.front();
+            variableNode["type_resolution"] = "unique";
+            variableNode["resolved_type_node"] = resolvedTypeId;
+        } else if (!normalizedType.empty() &&
+                   typeMatch != typeIdsByNormalizedName.end()) {
+            variableNode["type_resolution"] = "ambiguous";
+        } else {
+            variableNode["type_resolution"] = "unresolved";
+        }
+
+        projectNodes.push_back(std::move(variableNode));
+
+        if (!resolvedTypeId.empty()) {
+            llvm::json::Object typeEdge;
+            typeEdge["id"] = id + "->" + resolvedTypeId +
+                             ":declared_as_type";
+            typeEdge["source"] = id;
+            typeEdge["target"] = resolvedTypeId;
+            typeEdge["edge_type"] = "declared_as_type";
+            typeEdge["source_graph"] = "clang_variable_declarations";
+            projectEdges.push_back(std::move(typeEdge));
+        }
+
+        sourceVariableNodes.push_back({
+            id, file, function, name
+        });
+    }
+}
+
+// Connect source declarations to matching memory lifecycle variables.
+for (const auto& sourceVariable : sourceVariableNodes) {
+    for (const auto& nodeValue : projectNodes) {
+        const auto* node = nodeValue.getAsObject();
+        if (!node)
+            continue;
+
+        auto nodeType = node->getString("node_type");
+        if (!nodeType ||
+            nodeType->str() != "memory_variable")
+            continue;
+
+        auto name = node->getString("label");
+        auto file = node->getString("file");
+        auto function = node->getString("function");
+        auto memoryId = node->getString("id");
+
+        if (!name || !file || !function || !memoryId)
+            continue;
+
+        if (name->str() != sourceVariable.name)
+            continue;
+
+        // File paths may be absolute in one AST record and relative in
+        // another. Compare filenames when full paths differ.
+        if (!sourceVariable.file.empty() && !file->str().empty() &&
+            sourceVariable.file != file->str()) {
+
+            const auto sourceSlash =
+                sourceVariable.file.find_last_of("/\\\\");
+            const auto memorySlash =
+                file->str().find_last_of("/\\\\");
+
+            const std::string sourceBasename =
+                sourceSlash == std::string::npos
+                    ? sourceVariable.file
+                    : sourceVariable.file.substr(sourceSlash + 1);
+
+            const std::string memoryBasename =
+                memorySlash == std::string::npos
+                    ? file->str()
+                    : file->str().substr(memorySlash + 1);
+
+            if (sourceBasename != memoryBasename)
+                continue;
+        }
+
+        // Missing function metadata is not a reason to discard an
+        // otherwise matching declaration. Compare when both are known.
+        if (!sourceVariable.function.empty() &&
+            !function->str().empty() &&
+            function->str() != sourceVariable.function)
+            continue;
+
+        llvm::json::Object edge;
+        edge["id"] = sourceVariable.id + "->" +
+                     memoryId->str() + ":has_memory_lifecycle";
+        edge["source"] = sourceVariable.id;
+        edge["target"] = memoryId->str();
+        edge["edge_type"] = "has_memory_lifecycle";
+        edge["source_graph"] = "unified_project_graph";
+
+        projectEdges.push_back(std::move(edge));
+    }
+}
+
+llvm::json::Object projectGraph;
+projectGraph["schema_version"] = "1.0";
+projectGraph["evidence"] = "static_analysis";
+projectGraph["runtime_confirmed"] = false;
+projectGraph["node_count"] =
+    static_cast<std::int64_t>(projectNodes.size());
+projectGraph["edge_count"] =
+    static_cast<std::int64_t>(projectEdges.size());
+projectGraph["skipped_dependency_edges"] = skippedDependencyEdges;
+
+// Validate graph identity and references before transferring graph arrays.
+std::unordered_map<std::string, std::int64_t> nodeCounts;
+std::unordered_map<std::string, std::int64_t> edgeCounts;
+std::unordered_map<std::string, bool> knownNodeIds;
+
+std::int64_t duplicateNodeIds = 0;
+std::int64_t unresolvedTypes = 0;
+std::int64_t ambiguousTypes = 0;
+std::int64_t resolvedVariables = 0;
+std::int64_t danglingEdges = 0;
+
+for (const auto& value : projectNodes) {
+    const auto* node = value.getAsObject();
+    if (!node)
+        continue;
+
+    auto id = node->getString("id");
+    auto type = node->getString("node_type");
+
+    if (!id || !type)
+        continue;
+
+    if (knownNodeIds.find(id->str()) != knownNodeIds.end()) {
+        ++duplicateNodeIds;
+    } else {
+        knownNodeIds[id->str()] = true;
+    }
+
+    ++nodeCounts[type->str()];
+
+    if (type->str() == "project_variable") {
+        auto resolution = node->getString("type_resolution");
+
+        if (resolution) {
+            if (resolution->str() == "unresolved")
+                ++unresolvedTypes;
+            else if (resolution->str() == "ambiguous")
+                ++ambiguousTypes;
+            else if (resolution->str() == "unique")
+                ++resolvedVariables;
+        }
+    }
+}
+
+for (const auto& value : projectEdges) {
+    const auto* edge = value.getAsObject();
+    if (!edge)
+        continue;
+
+    auto sourceId = edge->getString("source");
+    auto targetId = edge->getString("target");
+    auto type = edge->getString("edge_type");
+
+    if (!sourceId || !targetId || !type)
+        continue;
+
+    ++edgeCounts[type->str()];
+
+    if (knownNodeIds.find(sourceId->str()) == knownNodeIds.end() ||
+        knownNodeIds.find(targetId->str()) == knownNodeIds.end()) {
+        ++danglingEdges;
+    }
+}
+
+llvm::json::Object nodeCategoryCounts;
+for (const auto& entry : nodeCounts)
+    nodeCategoryCounts[entry.first] = entry.second;
+
+llvm::json::Object edgeCategoryCounts;
+for (const auto& entry : edgeCounts)
+    edgeCategoryCounts[entry.first] = entry.second;
+
+llvm::json::Object integrity;
+integrity["validated"] = true;
+integrity["valid"] =
+    duplicateNodeIds == 0 && danglingEdges == 0;
+
+integrity["node_category_counts"] =
+    std::move(nodeCategoryCounts);
+integrity["edge_category_counts"] =
+    std::move(edgeCategoryCounts);
+
+integrity["duplicate_node_ids"] = duplicateNodeIds;
+integrity["dangling_edges"] = danglingEdges;
+
+integrity["source_variables_with_unique_type"] =
+    resolvedVariables;
+integrity["source_variables_with_ambiguous_type"] =
+    ambiguousTypes;
+integrity["source_variables_with_unresolved_type"] =
+    unresolvedTypes;
+
+integrity["type_resolution_scope"] =
+    "Unique normalized type-name matches only; unresolved and ambiguous matches remain unlinked.";
+
+projectGraph["integrity"] = std::move(integrity);
+
+projectGraph["nodes"] = std::move(projectNodes);
+projectGraph["edges"] = std::move(projectEdges);
+
+output["project_graph"] = std::move(projectGraph);
+
+llvm::outs() << llvm::formatv(
         "{0:2}\n",
         llvm::json::Value(std::move(output))
     );

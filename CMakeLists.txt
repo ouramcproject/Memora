@@ -31,6 +31,15 @@ target_link_libraries(memora_cli
 
 enable_testing()
 
+add_test(
+    NAME MemoraFunctionExecutionMemoryGraphTests
+    COMMAND python3
+        ${CMAKE_SOURCE_DIR}/tests/test_function_execution_memory_graph.py
+        $<TARGET_FILE:memora_analyze>
+        ${CMAKE_SOURCE_DIR}/tests/fixtures/function_execution_memory_graph.cpp
+)
+
+
 add_executable(memora_tests
     engine/tests/test_engine.cpp
 )
@@ -114,6 +123,14 @@ if(NOT EMSCRIPTEN)
     )
 
     add_test(
+        NAME MemoraAllocationAnalysisTests
+        COMMAND ${Python3_EXECUTABLE}
+            ${CMAKE_SOURCE_DIR}/tests/test_allocation_analysis.py
+            $<TARGET_FILE:memora_analyze>
+            ${CMAKE_SOURCE_DIR}/tests/fixtures/allocation_sample.cpp
+    )
+
+    add_test(
         NAME MemoraClangMultiFileTests
         COMMAND ${Python3_EXECUTABLE}
             ${CMAKE_SOURCE_DIR}/tests/test_clang_multifile.py
@@ -137,3 +154,125 @@ add_test(
     NAME MemoraDependencyGraphTests
     COMMAND ${Python3_EXECUTABLE} ${CMAKE_SOURCE_DIR}/tests/test_dependency_graph.py
 )
+
+add_test(
+    NAME MemoraMemoryWarningTests
+    COMMAND ${Python3_EXECUTABLE}
+        ${CMAKE_SOURCE_DIR}/tests/test_memory_warnings.py
+        $<TARGET_FILE:memora_analyze>
+        ${CMAKE_SOURCE_DIR}/tests/fixtures/memory_warnings_sample.cpp
+)
+
+add_test(
+    NAME MemoraMemorySummaryTests
+    COMMAND ${Python3_EXECUTABLE}
+        ${CMAKE_SOURCE_DIR}/tests/test_memory_summary.py
+        $<TARGET_FILE:memora_analyze>
+        ${CMAKE_SOURCE_DIR}/tests/fixtures/memory_warnings_sample.cpp
+)
+
+add_test(
+    NAME MemoraFunctionMemorySummaryTests
+    COMMAND ${Python3_EXECUTABLE}
+        ${CMAKE_SOURCE_DIR}/tests/test_function_memory_summary.py
+        $<TARGET_FILE:memora_analyze>
+        ${CMAKE_SOURCE_DIR}/tests/fixtures/memory_warnings_sample.cpp
+)
+
+add_test(
+    NAME MemoraVariableMemoryLifecycleTests
+    COMMAND ${Python3_EXECUTABLE}
+        ${CMAKE_SOURCE_DIR}/tests/test_variable_memory_lifecycle.py
+        $<TARGET_FILE:memora_analyze>
+        ${CMAKE_SOURCE_DIR}/tests/fixtures/memory_warnings_sample.cpp
+)
+
+add_test(
+    NAME MemoraMemoryLifecycleGraphTests
+    COMMAND ${Python3_EXECUTABLE}
+        ${CMAKE_SOURCE_DIR}/tests/test_memory_lifecycle_graph.py
+        $<TARGET_FILE:memora_analyze>
+        ${CMAKE_SOURCE_DIR}/tests/fixtures/memory_warnings_sample.cpp
+)
+
+add_test(
+    NAME MemoraUnifiedProjectGraphTests
+    COMMAND ${Python3_EXECUTABLE}
+        ${CMAKE_SOURCE_DIR}/tests/test_unified_project_graph.py
+        $<TARGET_FILE:memora_analyze>
+        ${CMAKE_SOURCE_DIR}/tests/fixtures/memory_warnings_sample.cpp
+)
+
+add_test(
+    NAME MemoraVariableTypeGraphTests
+    COMMAND ${Python3_EXECUTABLE}
+        ${CMAKE_SOURCE_DIR}/tests/test_variable_type_graph.py
+        $<TARGET_FILE:memora_analyze>
+        ${CMAKE_SOURCE_DIR}/tests/fixtures/variable_type_graph.cpp
+)
+
+add_test(
+    NAME MemoraProjectGraphIntegrityTests
+    COMMAND ${Python3_EXECUTABLE}
+        ${CMAKE_SOURCE_DIR}/tests/test_project_graph_integrity.py
+        $<TARGET_FILE:memora_analyze>
+        ${CMAKE_SOURCE_DIR}/tests/fixtures/variable_type_graph.cpp
+)
+    
+add_test(
+    NAME MemoraCallGraphTests
+    COMMAND ${Python3_EXECUTABLE}
+        ${CMAKE_SOURCE_DIR}/tests/test_call_graph.py
+        $<TARGET_FILE:memora_analyze>
+        ${CMAKE_SOURCE_DIR}/tests/fixtures/call_graph_sample.cpp
+)
+
+add_test(
+    NAME MemoraFunctionCallGraphTests
+    COMMAND ${Python3_EXECUTABLE}
+        ${CMAKE_SOURCE_DIR}/tests/test_function_call_graph.py
+        $<TARGET_FILE:memora_analyze>
+        ${CMAKE_SOURCE_DIR}/tests/fixtures/variable_type_graph.cpp
+)
+
+add_test(
+    NAME MemoraRecursionAnalysisTests
+    COMMAND python3
+        ${CMAKE_SOURCE_DIR}/tests/test_recursion_analysis.py
+        $<TARGET_FILE:memora_analyze>
+        ${CMAKE_SOURCE_DIR}/tests/fixtures/recursion_sample.cpp
+)
+
+
+add_test(
+    NAME MemoraFunctionMemoryGraphTests
+    COMMAND ${Python3_EXECUTABLE}
+        ${CMAKE_SOURCE_DIR}/tests/test_function_memory_graph.py
+        $<TARGET_FILE:memora_analyze>
+        ${CMAKE_SOURCE_DIR}/tests/fixtures/variable_type_graph.cpp
+)
+
+
+# Per-function loop nesting and branch complexity analysis.
+if(Python3_Interpreter_FOUND)
+    add_test(
+        NAME MemoraFunctionComplexityTests
+        COMMAND "${Python3_EXECUTABLE}"
+            "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_function_complexity.py"
+            "$<TARGET_FILE:memora_analyze>"
+            "${CMAKE_CURRENT_SOURCE_DIR}/tests/fixtures/function_complexity_sample.cpp"
+    )
+endif()
+
+
+# Consolidated per-function engineering profiles.
+if(Python3_Interpreter_FOUND)
+    add_test(
+        NAME MemoraFunctionEngineeringProfilesTests
+        COMMAND "${Python3_EXECUTABLE}"
+            "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_function_engineering_profiles.py"
+            "$<TARGET_FILE:memora_analyze>"
+            "${CMAKE_CURRENT_SOURCE_DIR}/tests/fixtures/function_engineering_profiles.cpp"
+    )
+endif()
+    

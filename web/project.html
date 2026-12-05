@@ -360,6 +360,7 @@
 
     let projectFiles = [];
     let activeFile = null;
+    let compilationDatabaseFile = null;
 
     const supportedExtensions = [
         ".c",
@@ -397,6 +398,9 @@
 
     function loadProject(fileCollection) {
         const selectedFiles = [...fileCollection];
+        compilationDatabaseFile = selectedFiles.find(file =>
+            file.name.toLowerCase() === "compile_commands.json"
+        ) || null;
 
         projectFiles = selectedFiles
             .filter(file => {
@@ -464,12 +468,16 @@
                 content: await file.text()
             })));
 
+            const compileCommands = compilationDatabaseFile
+                ? await compilationDatabaseFile.text()
+                : null;
+
             const response = await fetch(
                 backendUrl.href.replace(/\/+$/, "") + "/api/analyze-project",
                 {
                     method: "POST",
                     headers: { "Content-Type": "application/json" },
-                    body: JSON.stringify({ files })
+                    body: JSON.stringify({ files, compile_commands: compileCommands })
                 }
             );
 
@@ -602,6 +610,7 @@
     function clearProject() {
         projectFiles = [];
         activeFile = null;
+        compilationDatabaseFile = null;
         document.getElementById("analyzeButton").disabled = true;
         document.getElementById("analyzeButton").textContent =
             "Run Clang AST Analysis";

@@ -367,8 +367,8 @@ def test_project_analysis_rebases_compilation_database_and_adds_fallback_units(
         fallback = next(item for item in database if "extra.cpp" in item["file"])
         assert str(tmp_path) not in configured["file"]
         assert configured["directory"].endswith("/build")
-        workspace_root = Path(configured["file"]).parents[3]
-        assert any(arg.startswith("-I") and str(workspace_root) in arg for arg in configured["arguments"])
+        project_root = Path(configured["file"]).parents[2]
+        assert any(arg.startswith("-I") and str(project_root) in arg for arg in configured["arguments"])
         assert "extra.cpp" in fallback["file"]
         assert "-std=c++17" in fallback["arguments"]
         return SimpleNamespace(

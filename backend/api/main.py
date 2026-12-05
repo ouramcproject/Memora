@@ -238,7 +238,6 @@ def _compilation_database_for_workspace(
         relative for _, relative in validated_files
         if relative.suffix.lower() in {".c", ".cc", ".cpp", ".cxx"}
     ]
-    normalized_sources = [relative.as_posix() for relative in source_files]
     workspace = workspace.resolve()
     mapped_entries: list[dict] = []
     covered: set[str] = set()
@@ -291,8 +290,8 @@ def _compilation_database_for_workspace(
         old_root_text = str(old_root) if old_root else ""
         rebased_args = []
         for argument in arguments:
-            if old_root_text and (argument == old_root_text or argument.startswith(old_root_text + os.sep)):
-                argument = str(workspace) + argument[len(old_root_text):]
+            if old_root_text and old_root_text in argument:
+                argument = argument.replace(old_root_text, str(workspace))
             rebased_args.append(argument)
 
         old_dir = Path(directory) if directory else old_file.parent

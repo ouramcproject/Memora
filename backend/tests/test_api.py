@@ -1,3 +1,4 @@
+import asyncio
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -213,3 +214,91 @@ def test_output_truncation_marker_is_reported_and_hidden(
     assert data["output_truncated"] is True
     assert marker not in data["stdout"]
     assert marker not in data["stderr"]
+
+
+
+def test_rejects_oversized_request_body_before_json_parsing():
+    response = client.post(
+        "/api/compile-run",
+        content=b" " * (main.MAX_REQUEST_BODY_BYTES + 1),
+        headers={"Content-Type": "application/json"},
+    )
+
+    assert response.status_code == 413
+    assert "2 MiB" in response.json()["detail"]
+
+
+def test_health_reports_request_and_concurrency_limits(monkeypatch):
+    monkeypatch.setattr(main.shutil, "which", lambda _: None)
+
+    data = client.get("/health").json()
+
+    assert data["limits"]["max_request_body_bytes"] == 2 * 1024 * 1024
+    assert data["limits"]["max_concurrent_runners"] == 2
+
+
+def test_rejects_job_when_runner_capacity_is_full(monkeypatch):
+    class BusySemaphore:
+        def acquire(self, blocking=False):
+            return False
+
+        def release(self):
+            raise AssertionError("A slot must not be released if it was not acquired.")
+
+    monkeypatch.setattr(main.shutil, "which", lambda _: "/usr/bin/docker")
+    monkeypatch.setattr(main, "RUNNER_SLOTS", BusySemaphore())
+
+    response = client.post("/api/compile-run", json={
+        "files": [{"name": "main.cpp", "content": "int main(){return 0;}"}],
+    })
+
+    assert response.status_code == 429
+    assert "maximum number of jobs" in response.json()["detail"]
+
+
+
+
+
+def test_streamed_request_body_limit_without_content_length():
+    middleware = main.RequestBodyLimitMiddleware(
+        lambda scope, receive, send: None,
+        main.MAX_REQUEST_BODY_BYTES,
+    )
+
+    scope = {
+        "type": "http",
+        "method": "POST",
+        "path": "/api/compile-run",
+        "headers": [],
+    }
+
+    chunks = [
+        {
+            "type": "http.request",
+            "body": b"x" * (main.MAX_REQUEST_BODY_BYTES // 2),
+            "more_body": True,
+        },
+        {
+            "type": "http.request",
+            "body": b"x" * (main.MAX_REQUEST_BODY_BYTES // 2 + 1),
+            "more_body": True,
+        },
+    ]
+
+    sent = []
+
+    async def receive():
+        return chunks.pop(0)
+
+    async def send(message):
+        sent.append(message)
+
+    async def downstream(scope, receive, send):
+        raise AssertionError("Oversized request reached the application.")
+
+    middleware.app = downstream
+
+    asyncio.run(middleware(scope, receive, send))
+
+    assert sent[0]["status"] == 413
+    assert b"2 MiB" in sent[1]["body"]

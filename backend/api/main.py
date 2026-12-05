@@ -138,7 +138,7 @@ app = FastAPI(title="Memora C++ Runner API", version="1.1.0")
 
 allowed_origins = os.getenv(
     "MEMORA_ALLOWED_ORIGINS",
-    "https://ouramcproject.github.io,http://localhost:8000,http://127.0.0.1:8000",
+    "https://ouramcproject.github.io,http://localhost:5500,http://127.0.0.1:5500,http://localhost:8000,http://127.0.0.1:8000",
 ).split(",")
 
 app.add_middleware(

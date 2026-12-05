@@ -5,29 +5,69 @@
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <title>Memora | C++17 Compiler & Runner</title>
 <style>
-*{box-sizing:border-box}body{margin:0;background:#080d18;color:#e5e7eb;font-family:system-ui,sans-serif}
-header{padding:22px 5%;background:#0c1424;border-bottom:1px solid #263247}header h1{margin:0;color:#73b7ff}
-main{max-width:1200px;margin:auto;padding:24px 5%}.panel{background:#111b2d;border:1px solid #334155;border-radius:12px;padding:18px;margin-bottom:18px}
-label{display:block;color:#aab7ca;font-size:13px;margin:10px 0 6px}input,textarea{width:100%;background:#080d18;color:#e5e7eb;border:1px solid #334155;border-radius:7px;padding:11px;font:14px ui-monospace,monospace}
-textarea{min-height:360px;resize:vertical;line-height:1.5}#stdin{min-height:75px}button{background:#2563eb;color:white;border:0;border-radius:7px;padding:11px 17px;font-weight:700;cursor:pointer;margin:8px 8px 0 0}button.secondary{background:#334155}
-.actions{display:flex;flex-wrap:wrap;align-items:center;gap:8px}.hint{color:#94a3b8;font-size:13px;line-height:1.5}#status{color:#93c5fd;margin-top:12px}pre{white-space:pre-wrap;overflow-wrap:anywhere;background:#080d18;border:1px solid #263247;border-radius:8px;padding:14px;min-height:80px}
-@media(max-width:650px){textarea{min-height:280px}}
+*{box-sizing:border-box}
+body{margin:0;background:#080d18;color:#e5e7eb;font-family:system-ui,sans-serif}
+header{padding:22px 5%;background:#0c1424;border-bottom:1px solid #263247}
+header h1{margin:0;color:#73b7ff}
+main{max-width:1200px;margin:auto;padding:24px 5%}
+.panel{background:#111b2d;border:1px solid #334155;border-radius:12px;padding:18px;margin-bottom:18px}
+h2{margin-top:0;color:#9cc4ff;font-size:19px}
+label{display:block;color:#aab7ca;font-size:13px;margin:10px 0 6px}
+input,textarea{width:100%;background:#080d18;color:#e5e7eb;border:1px solid #334155;border-radius:7px;padding:11px;font:14px ui-monospace,monospace}
+textarea{min-height:360px;resize:vertical;line-height:1.5}
+#stdin{min-height:75px}
+button{background:#2563eb;color:white;border:0;border-radius:7px;padding:11px 17px;font-weight:700;cursor:pointer;margin:8px 8px 0 0}
+button.secondary{background:#334155}
+button:disabled{opacity:.6;cursor:wait}
+.actions{display:flex;flex-wrap:wrap;align-items:center;gap:8px}
+.hint{color:#94a3b8;font-size:13px;line-height:1.5}
+#status{color:#93c5fd;margin-top:12px;line-height:1.5}
+#status[data-state="success"]{color:#86efac}
+#status[data-state="warning"]{color:#fbbf24}
+#status[data-state="error"]{color:#fca5a5}
+#healthStatus{padding:10px 12px;border:1px solid #334155;border-radius:8px;background:#080d18;font-size:13px;line-height:1.5}
+#healthStatus[data-state="ready"]{color:#86efac;border-color:#166534}
+#healthStatus[data-state="warning"]{color:#fbbf24;border-color:#854d0e}
+#healthStatus[data-state="error"]{color:#fca5a5;border-color:#7f1d1d}
+#healthStatus[data-state="checking"]{color:#93c5fd}
+.metrics{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:12px;margin:14px 0}
+.metric{padding:14px;background:#080d18;border:1px solid #263247;border-radius:8px;min-width:0}
+.metric span{display:block;color:#94a3b8;font-size:12px;margin-bottom:7px}
+.metric strong{display:block;color:#68d7bd;font-size:16px;overflow-wrap:anywhere}
+pre{white-space:pre-wrap;overflow-wrap:anywhere;background:#080d18;border:1px solid #263247;border-radius:8px;padding:14px;min-height:80px;color:#e5e7eb}
+#runtimeMetrics[hidden]{display:none}
+@media(max-width:700px){
+    textarea{min-height:280px}
+    .metrics{grid-template-columns:repeat(2,minmax(0,1fr))}
+}
+@media(max-width:400px){
+    .metrics{grid-template-columns:1fr}
+}
 </style>
 </head>
 <body>
-<header><h1>Memora C++17 Compiler & Runner</h1><p class="hint">Compile and run complete C++17 programs, including multi-file projects.</p></header>
+<header>
+    <h1>Memora C++17 Compiler & Runner</h1>
+    <p class="hint">Compile and run complete C++17 programs, including multi-file projects.</p>
+</header>
+
 <main>
 <section class="panel">
-<label for="apiUrl">Backend HTTPS URL</label>
-<input id="apiUrl" placeholder="https://your-memora-api.example.com">
-<p class="hint">The public website needs the separately hosted Memora backend. The URL is saved only in this browser.</p>
-<label for="extraFiles">Additional C++ source and header files</label>
-<input id="extraFiles" type="file" multiple accept=".cpp,.cc,.cxx,.h,.hpp,.hh,.hxx">
-<p id="fileStatus" class="hint">No additional files selected. The editor is submitted as main.cpp.</p>
+    <h2>Backend connection</h2>
+    <label for="apiUrl">Backend HTTPS URL</label>
+    <input id="apiUrl" placeholder="https://your-memora-api.example.com">
+    <p class="hint">The public website needs the separately hosted Memora backend. The URL is saved only in this browser.</p>
+    <p id="healthStatus" data-state="unknown" role="status">Backend URL not configured.</p>
+
+    <label for="extraFiles">Additional C++ source and header files</label>
+    <input id="extraFiles" type="file" multiple accept=".cpp,.cc,.cxx,.h,.hpp,.hh,.hxx">
+    <p id="fileStatus" class="hint">No additional files selected. The editor is submitted as main.cpp.</p>
 </section>
+
 <section class="panel">
-<label for="source">main.cpp</label>
-<textarea id="source" spellcheck="false">#include <iostream>
+    <h2>Source code</h2>
+    <label for="source">main.cpp</label>
+    <textarea id="source" spellcheck="false">#include <iostream>
 #include <vector>
 
 int main() {
@@ -42,14 +82,55 @@ int main() {
     std::cout << "Total: " << total << '\n';
     return 0;
 }</textarea>
-<label for="stdin">Program standard input (optional)</label>
-<textarea id="stdin" rows="3" placeholder="Input read by std::cin"></textarea>
-<div class="actions"><button id="run">Compile & Run</button><button class="secondary" id="reset">Reset Example</button></div>
-<div id="status" role="status">Ready. Configure your backend URL to run code.</div>
+
+    <label for="stdin">Program standard input (optional)</label>
+    <textarea id="stdin" rows="3" placeholder="Input read by std::cin"></textarea>
+
+    <div class="actions">
+        <button id="run">Compile & Run</button>
+        <button class="secondary" id="reset">Reset Example</button>
+    </div>
+
+    <div id="status" data-state="unknown" role="status" aria-live="polite">
+        Ready. Configure your backend URL to run code.
+    </div>
 </section>
-<section class="panel"><h2>Compiler diagnostics</h2><pre id="stderr">No diagnostics yet.</pre><h2>Program output</h2><pre id="stdout">No program output yet.</pre></section>
-<p class="hint">Limits: C++17, 32 files, 256 KB combined source, 2-second program runtime, 256 MB memory. OS-specific APIs, external libraries and hardware access are not provided.</p>
+
+<section class="panel">
+    <h2>Runtime metrics</h2>
+    <div id="runtimeMetrics" class="metrics" hidden>
+        <div class="metric">
+            <span>Wall time</span>
+            <strong id="metricDuration">—</strong>
+        </div>
+        <div class="metric">
+            <span>Exit code</span>
+            <strong id="metricExitCode">—</strong>
+        </div>
+        <div class="metric">
+            <span>Timeout</span>
+            <strong id="metricTimeout">—</strong>
+        </div>
+        <div class="metric">
+            <span>Output status</span>
+            <strong id="metricOutput">—</strong>
+        </div>
+    </div>
+
+    <h2>Compiler diagnostics</h2>
+    <pre id="stderr">No diagnostics yet.</pre>
+
+    <h2>Program output</h2>
+    <pre id="stdout">No program output yet.</pre>
+</section>
+
+<p class="hint">
+    Limits: C++17, 32 files, 256 KB combined source, 32 KB standard input,
+    2-second program runtime, 256 MB memory. OS-specific APIs, external
+    libraries and hardware access are not provided.
+</p>
 </main>
+
 <script src="runner.js"></script>
 </body>
 </html>

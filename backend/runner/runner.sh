@@ -4,26 +4,23 @@ set -u
 cd /workspace
 shopt -s globstar nullglob
 
-# Keep at most LIMIT bytes, detect overflow using one extra byte, and drain
-# the remaining input so the producer does not block on a full pipe.
-limit_stream() {
-    local limit="$1"
-    local marker="$2"
-    local temporary_file
-    local captured_bytes
+OUTPUT_LIMIT=48000
+TEMP_DIR="$(mktemp -d /tmp/memora-output.XXXXXX)"
+trap 'rm -rf "$TEMP_DIR"' EXIT
 
-    temporary_file="$(mktemp /tmp/memora-output.XXXXXX)"
-    head -c "$((limit + 1))" > "$temporary_file"
-    cat >/dev/null
+# Emit at most LIMIT bytes and append a marker only when data was discarded.
+limit_file() {
+    local file="$1"
+    local limit="$2"
+    local marker="$3"
+    local size
 
-    captured_bytes="$(wc -c < "$temporary_file")"
-    head -c "$limit" "$temporary_file"
+    size="$(wc -c < "$file")"
+    head -c "$limit" "$file"
 
-    if (( captured_bytes > limit )); then
-        printf '\\n%s\\n' "$marker"
+    if (( size > limit )); then
+        printf '\n%s\n' "$marker"
     fi
-
-    rm -f "$temporary_file"
 }
 
 sources=(/workspace/**/*.cpp /workspace/**/*.cc /workspace/**/*.cxx)
@@ -33,7 +30,6 @@ if [ "${#sources[@]}" -eq 0 ]; then
     exit 2
 fi
 
-# Add every submitted directory as an include path.
 include_flags=()
 while IFS= read -r -d '' directory; do
     include_flags+=("-I${directory}")
@@ -46,10 +42,15 @@ timeout -k 1s 5s g++ \
     "${include_flags[@]}" \
     "${sources[@]}" \
     -o /tmp/memora_program \
-    2> >(limit_stream 48000 MEMORA_OUTPUT_TRUNCATED_STDERR >&2)
+    > "$TEMP_DIR/compiler.stdout" \
+    2> "$TEMP_DIR/compiler.stderr"
 
 compile_status=$?
-wait
+
+limit_file "$TEMP_DIR/compiler.stdout" "$OUTPUT_LIMIT" \
+    MEMORA_OUTPUT_TRUNCATED_STDOUT
+limit_file "$TEMP_DIR/compiler.stderr" "$OUTPUT_LIMIT" \
+    MEMORA_OUTPUT_TRUNCATED_STDERR >&2
 
 if [ "$compile_status" -ne 0 ]; then
     if [ "$compile_status" -eq 124 ] || [ "$compile_status" -eq 137 ]; then
@@ -63,11 +64,15 @@ echo "=== PROGRAM OUTPUT ==="
 
 timeout -k 1s 2s /tmp/memora_program \
     < /workspace/.memora_stdin \
-    > >(limit_stream 48000 MEMORA_OUTPUT_TRUNCATED_STDOUT) \
-    2> >(limit_stream 48000 MEMORA_OUTPUT_TRUNCATED_STDERR >&2)
+    > "$TEMP_DIR/program.stdout" \
+    2> "$TEMP_DIR/program.stderr"
 
 status=$?
-wait
+
+limit_file "$TEMP_DIR/program.stdout" "$OUTPUT_LIMIT" \
+    MEMORA_OUTPUT_TRUNCATED_STDOUT
+limit_file "$TEMP_DIR/program.stderr" "$OUTPUT_LIMIT" \
+    MEMORA_OUTPUT_TRUNCATED_STDERR >&2
 
 if [ "$status" -eq 124 ] || [ "$status" -eq 137 ]; then
     echo "Program exceeded the 2-second execution limit." >&2

@@ -29,6 +29,8 @@ target_link_libraries(memora_cli
         memora_core
 )
 
+if(NOT EMSCRIPTEN)
+
 enable_testing()
 
 add_test(
@@ -283,4 +285,5 @@ if(Python3_Interpreter_FOUND)
             "${CMAKE_CURRENT_SOURCE_DIR}/tests/fixtures/function_engineering_profiles.cpp"
     )
 endif()
-    
+
+endif() # Native-only test registration

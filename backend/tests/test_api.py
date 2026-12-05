@@ -330,11 +330,11 @@ def test_project_analysis_runs_native_analyzer_without_docker(
     response = client.post("/api/analyze-project", json={
         "files": [
             {
-                "name": "sample/src/main.cpp",
+                "name": "Memora/sample/src/main.cpp",
                 "content": "int main() { return 0; }",
             },
             {
-                "name": "sample/include/value.hpp",
+                "name": "Memora/sample/include/value.hpp",
                 "content": "#pragma once",
             },
         ],
@@ -379,15 +379,15 @@ def test_project_analysis_rebases_compilation_database_and_adds_fallback_units(
     monkeypatch.setattr(main.subprocess, "run", fake_run)
     response = client.post("/api/analyze-project", json={
         "files": [
-            {"name": "sample/src/main.cpp", "content": "int main() { return 0; }"},
-            {"name": "sample/src/extra.cpp", "content": "void extra() {}"},
-            {"name": "sample/include/value.hpp", "content": "#pragma once"},
+            {"name": "Memora/sample/src/main.cpp", "content": "int main() { return 0; }"},
+            {"name": "Memora/sample/src/extra.cpp", "content": "void extra() {}"},
+            {"name": "Memora/sample/include/value.hpp", "content": "#pragma once"},
         ],
         "compile_commands": __import__("json").dumps([
             {
-                "directory": "/original/build",
-                "file": "/original/sample/src/main.cpp",
-                "command": "clang++ -I/original/sample/include -c /original/sample/src/main.cpp",
+                "directory": "/original/Memora/build",
+                "file": "/original/Memora/sample/src/main.cpp",
+                "command": "clang++ -I/original/sample/include -c /original/Memora/sample/src/main.cpp",
             }
         ]),
     })

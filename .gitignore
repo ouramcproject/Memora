@@ -20,3 +20,13 @@ cmake-build-*/
 
 # Temporary files
 *.tmp
+
+# Python virtual environment and generated files
+.venv/
+__pycache__/
+*.py[cod]
+.pytest_cache/
+
+# Generated analysis reports
+memora-analysis.json
+memora-validation-report.json

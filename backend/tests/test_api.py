@@ -302,3 +302,156 @@ def test_streamed_request_body_limit_without_content_length():
 
     assert sent[0]["status"] == 413
     assert b"2 MiB" in sent[1]["body"]
+
+
+def test_project_analysis_runs_native_analyzer_without_docker(
+    monkeypatch, tmp_path
+):
+    analyzer = tmp_path / "memora_analyze"
+    analyzer.write_text("test analyzer placeholder")
+    monkeypatch.setattr(main, "ANALYZER_BINARY", analyzer)
+
+    def fake_run(command, **kwargs):
+        assert command[0] == str(analyzer)
+        assert command[1] == "--project"
+        project = Path(command[2])
+        assert kwargs["cwd"] == str(project)
+        assert (project / "sample" / "src" / "main.cpp").read_text() == "int main() { return 0; }"
+        assert (project / "sample" / "include" / "value.hpp").is_file()
+        return SimpleNamespace(
+            returncode=0,
+            stdout='{"engine":"Memora Clang Frontend","functions":[]}',
+            stderr="",
+        )
+
+    monkeypatch.setattr(main.subprocess, "run", fake_run)
+    monkeypatch.setattr(main.shutil, "which", lambda _: None)
+
+    response = client.post("/api/analyze-project", json={
+        "files": [
+            {
+                "name": "sample/src/main.cpp",
+                "content": "int main() { return 0; }",
+            },
+            {
+                "name": "sample/include/value.hpp",
+                "content": "#pragma once",
+            },
+        ],
+    })
+
+    assert response.status_code == 200
+    data = response.json()
+    assert data["analysis"]["engine"] == "Memora Clang Frontend"
+    assert data["metadata"]["analysis_mode"] == "static_ast"
+    assert data["metadata"]["runtime_executed"] is False
+    assert data["metadata"]["source_file_count"] == 2
+
+
+def test_project_analysis_accepts_c_source(monkeypatch, tmp_path):
+    analyzer = tmp_path / "memora_analyze"
+    analyzer.write_text("test analyzer placeholder")
+    monkeypatch.setattr(main, "ANALYZER_BINARY", analyzer)
+    monkeypatch.setattr(
+        main.subprocess,
+        "run",
+        lambda *args, **kwargs: SimpleNamespace(
+            returncode=0, stdout='{"engine":"Memora"}', stderr=""
+        ),
+    )
+
+    response = client.post("/api/analyze-project", json={
+        "files": [{"name": "main.c", "content": "int main(void) { return 0; }"}],
+    })
+
+    assert response.status_code == 200
+
+
+def test_project_analysis_rejects_header_only_project():
+    response = client.post("/api/analyze-project", json={
+        "files": [{"name": "value.hpp", "content": "#pragma once"}],
+    })
+    assert response.status_code == 400
+
+
+def test_project_analysis_rejects_duplicate_paths():
+    response = client.post("/api/analyze-project", json={
+        "files": [
+            {"name": "main.cpp", "content": "int main(){}"},
+            {"name": "main.cpp", "content": "int main(){}"},
+        ],
+    })
+    assert response.status_code == 400
+
+
+def test_project_analysis_rejects_missing_analyzer(monkeypatch):
+    monkeypatch.setattr(main, "ANALYZER_BINARY", Path("/missing/memora_analyze"))
+
+    response = client.post("/api/analyze-project", json={
+        "files": [{"name": "main.cpp", "content": "int main(){}"}],
+    })
+    assert response.status_code == 503
+
+
+def test_project_analysis_rejects_oversized_total(monkeypatch, tmp_path):
+    analyzer = tmp_path / "memora_analyze"
+    analyzer.write_text("test analyzer placeholder")
+    monkeypatch.setattr(main, "ANALYZER_BINARY", analyzer)
+
+    response = client.post("/api/analyze-project", json={
+        "files": [{
+            "name": "main.cpp",
+            "content": " " * (main.MAX_ANALYSIS_SOURCE_BYTES + 1),
+        }],
+    })
+    assert response.status_code in (413, 422)
+
+
+def test_project_analysis_timeout_returns_gateway_timeout(
+    monkeypatch, tmp_path
+):
+    analyzer = tmp_path / "memora_analyze"
+    analyzer.write_text("test analyzer placeholder")
+    monkeypatch.setattr(main, "ANALYZER_BINARY", analyzer)
+
+    def timeout(*args, **kwargs):
+        raise main.subprocess.TimeoutExpired(args[0], timeout=30)
+
+    monkeypatch.setattr(main.subprocess, "run", timeout)
+
+    response = client.post("/api/analyze-project", json={
+        "files": [{"name": "main.cpp", "content": "int main(){}"}],
+    })
+    assert response.status_code == 408
+
+
+def test_analysis_endpoint_is_protected_by_request_body_limit():
+    response = client.post(
+        "/api/analyze-project",
+        content=b" " * (main.MAX_REQUEST_BODY_BYTES + 1),
+        headers={"Content-Type": "application/json"},
+    )
+    assert response.status_code == 413
+
+
+def test_project_analysis_rejects_when_analysis_slot_is_busy(
+    monkeypatch, tmp_path
+):
+    analyzer = tmp_path / "memora_analyze"
+    analyzer.write_text("test analyzer placeholder")
+    monkeypatch.setattr(main, "ANALYZER_BINARY", analyzer)
+
+    class BusySemaphore:
+        def acquire(self, blocking=False):
+            return False
+
+        def release(self):
+            raise AssertionError("Busy analysis slot must not be released.")
+
+    monkeypatch.setattr(main, "ANALYSIS_SLOTS", BusySemaphore())
+
+    response = client.post("/api/analyze-project", json={
+        "files": [{"name": "main.cpp", "content": "int main(){}"}],
+    })
+    assert response.status_code == 429
+

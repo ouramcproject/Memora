@@ -88,6 +88,35 @@
             display: none;
         }
 
+        .picker-label {
+            position: relative;
+            display: inline-flex;
+            align-items: center;
+            justify-content: center;
+            padding: 12px 18px;
+            border: 0;
+            border-radius: 8px;
+            background: #2563eb;
+            color: white;
+            font-weight: 600;
+            cursor: pointer;
+            overflow: hidden;
+        }
+
+        .picker-label.secondary {
+            background: #334155;
+        }
+
+        .picker-label input[type="file"] {
+            display: block;
+            position: absolute;
+            inset: 0;
+            width: 100%;
+            height: 100%;
+            opacity: 0;
+            cursor: pointer;
+        }
+
         .metrics {
             display: grid;
             grid-template-columns: repeat(4, 1fr);
@@ -216,37 +245,53 @@
 
         <p>
             Import a project folder or select source files.
-            Files remain in your browser and are not uploaded to a server.
+            Files stay in your browser until you explicitly run Clang analysis.
+            Analysis uploads the selected source and header files only to the
+            backend URL you configure below. The analyzer does not execute your code.
         </p>
 
-        <div class="actions">
-            <button id="folderButton">
-                Select Project Folder
-            </button>
-
-            <button id="filesButton" class="secondary">
-                Select Source Files
-            </button>
-
-            <button id="clearButton" class="secondary">
-                Clear Project
+        <div style="display:flex;flex-wrap:wrap;align-items:center;gap:10px;margin-top:16px">
+            <label for="backendUrl" style="color:#cbd5e1;font-size:14px">
+                Analysis backend URL
+            </label>
+            <input
+                id="backendUrl"
+                type="url"
+                value="http://localhost:8000"
+                spellcheck="false"
+                style="min-width:260px;max-width:100%;padding:10px;border:1px solid #334155;border-radius:7px;background:#080d18;color:#e5e7eb"
+            >
+            <button id="analyzeButton" disabled>
+                Run Clang AST Analysis
             </button>
         </div>
 
-        <input
-            type="file"
-            id="folderInput"
-            webkitdirectory
-            directory
-            multiple
-        >
+        <div class="actions">
+            <label class="picker-label">
+                Select Project Folder
+                <input
+                    type="file"
+                    id="folderInput"
+                    webkitdirectory
+                    directory
+                    multiple
+                >
+            </label>
 
-        <input
-            type="file"
-            id="filesInput"
-            multiple
-            accept=".c,.h,.cpp,.cc,.cxx,.hpp,.hh,.hxx"
-        >
+            <label class="picker-label secondary">
+                Select Source Files
+                <input
+                    type="file"
+                    id="filesInput"
+                    multiple
+                    accept=".c,.h,.cpp,.cc,.cxx,.hpp,.hh,.hxx"
+                >
+            </label>
+
+            <button type="button" id="clearButton" class="secondary">
+                Clear Project
+            </button>
+        </div>
 
         <div id="status">
             No project selected.
@@ -327,12 +372,6 @@
         ".hxx"
     ];
 
-    document.getElementById("folderButton")
-        .addEventListener("click", () => folderInput.click());
-
-    document.getElementById("filesButton")
-        .addEventListener("click", () => filesInput.click());
-
     folderInput.addEventListener("change", event => {
         loadProject(event.target.files);
     });
@@ -343,6 +382,9 @@
 
     document.getElementById("clearButton")
         .addEventListener("click", clearProject);
+
+    document.getElementById("analyzeButton")
+        .addEventListener("click", runClangAnalysis);
 
     document.getElementById("fileSearch")
         .addEventListener("input", renderFileList);
@@ -359,7 +401,7 @@
                 );
             })
             .sort((a, b) =>
-                a.webkitRelativePath.localeCompare(
+                (a.webkitRelativePath || a.name).localeCompare(
                     b.webkitRelativePath || b.name
                 )
             );
@@ -376,6 +418,87 @@
 
         status.textContent =
             `Loaded ${projectFiles.length} C/C++ source and header files.`;
+
+        document.getElementById("analyzeButton").disabled =
+            !projectFiles.some(file =>
+                /\.(c|cc|cpp|cxx)$/i.test(file.name)
+            );
+    }
+
+    async function runClangAnalysis() {
+        if (projectFiles.length === 0) {
+            status.textContent = "Select a project before running analysis.";
+            return;
+        }
+
+        const button = document.getElementById("analyzeButton");
+        const backend = document.getElementById("backendUrl").value
+            .trim()
+            .replace(/\/+$/, "");
+
+        let backendUrl;
+        try {
+            backendUrl = new URL(backend);
+            if (!["http:", "https:"].includes(backendUrl.protocol)) {
+                throw new Error("Use an HTTP or HTTPS backend URL.");
+            }
+        } catch (error) {
+            status.textContent = "Invalid backend URL: " + error.message;
+            return;
+        }
+
+        button.disabled = true;
+        button.textContent = "Analyzing project...";
+        status.textContent =
+            "Uploading selected source files to your configured backend and running Clang AST analysis...";
+
+        try {
+            const files = await Promise.all(projectFiles.map(async file => ({
+                name: file.webkitRelativePath || file.name,
+                content: await file.text()
+            })));
+
+            const response = await fetch(
+                backendUrl.href.replace(/\/+$/, "") + "/api/analyze-project",
+                {
+                    method: "POST",
+                    headers: { "Content-Type": "application/json" },
+                    body: JSON.stringify({ files })
+                }
+            );
+
+            const payload = await response.json();
+
+            if (!response.ok) {
+                throw new Error(payload.detail || `Backend returned HTTP ${response.status}`);
+            }
+
+            if (!payload.analysis || typeof payload.analysis !== "object") {
+                throw new Error("Backend response did not contain analyzer JSON.");
+            }
+
+            localStorage.setItem(
+                "memoraAnalyzerReport",
+                JSON.stringify({
+                    analysis: payload.analysis,
+                    metadata: payload.metadata || {},
+                    projectName: projectFiles[0].webkitRelativePath
+                        ? projectFiles[0].webkitRelativePath.split("/")[0]
+                        : "Uploaded C/C++ project"
+                })
+            );
+
+            status.textContent =
+                `Clang analysis completed in ${payload.metadata?.wall_time_ms ?? "?"} ms. Opening Engineering Report...`;
+
+            window.location.href = "report.html";
+        } catch (error) {
+            console.error(error);
+            status.textContent =
+                "Clang analysis failed: " + error.message;
+            button.disabled = false;
+            button.textContent = "Run Clang AST Analysis";
+        }
     }
 
     function updateMetrics() {
@@ -473,6 +596,9 @@
     function clearProject() {
         projectFiles = [];
         activeFile = null;
+        document.getElementById("analyzeButton").disabled = true;
+        document.getElementById("analyzeButton").textContent =
+            "Run Clang AST Analysis";
 
         folderInput.value = "";
         filesInput.value = "";

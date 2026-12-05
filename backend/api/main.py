@@ -22,6 +22,12 @@ MAX_STDIN_BYTES = 32 * 1024
 MAX_OUTPUT_CHARS = 48_000
 MAX_REQUEST_BODY_BYTES = 2 * 1024 * 1024
 MAX_CONCURRENT_RUNNERS = 2
+MAX_ANALYSIS_FILES = 64
+MAX_ANALYSIS_SOURCE_BYTES = 1024 * 1024
+MAX_ANALYSIS_OUTPUT_BYTES = 8 * 1024 * 1024
+MAX_ANALYSIS_TIMEOUT_SECONDS = 30
+ANALYSIS_SLOTS = threading.BoundedSemaphore(1)
+ANALYZER_BINARY = Path(__file__).resolve().parents[2] / "build" / "memora_analyze"
 RUNNER_SLOTS = threading.BoundedSemaphore(MAX_CONCURRENT_RUNNERS)
 STDOUT_TRUNCATION_MARKER = "MEMORA_OUTPUT_TRUNCATED_STDOUT"
 STDERR_TRUNCATION_MARKER = "MEMORA_OUTPUT_TRUNCATED_STDERR"
@@ -33,7 +39,7 @@ def clean_limited_output(value: str, marker: str) -> tuple[str, bool]:
     return value[:MAX_OUTPUT_CHARS], truncated
 
 ALLOWED_EXTENSIONS = {
-    ".cpp", ".cc", ".cxx", ".h", ".hpp", ".hh", ".hxx"
+    ".c", ".cpp", ".cc", ".cxx", ".h", ".hpp", ".hh", ".hxx"
 }
 
 
@@ -49,7 +55,7 @@ class RequestBodyLimitMiddleware:
         if not (
             scope["type"] == "http"
             and scope.get("method") == "POST"
-            and scope.get("path") == "/api/compile-run"
+            and scope.get("path") in {"/api/compile-run", "/api/analyze-project"}
         ):
             await self.app(scope, receive, send)
             return
@@ -156,6 +162,30 @@ class CompileRequest(BaseModel):
     stdin: str = Field(default="", max_length=MAX_STDIN_BYTES)
 
 
+class AnalysisSourceFile(BaseModel):
+    name: str = Field(min_length=1, max_length=180)
+    content: str = Field(max_length=MAX_ANALYSIS_SOURCE_BYTES)
+
+
+class ProjectAnalysisRequest(BaseModel):
+    files: list[AnalysisSourceFile] = Field(
+        min_length=1,
+        max_length=MAX_ANALYSIS_FILES,
+    )
+
+
+class AnalysisSourceFile(BaseModel):
+    name: str = Field(min_length=1, max_length=180)
+    content: str = Field(max_length=MAX_ANALYSIS_SOURCE_BYTES)
+
+
+class ProjectAnalysisRequest(BaseModel):
+    files: list[AnalysisSourceFile] = Field(
+        min_length=1,
+        max_length=MAX_ANALYSIS_FILES,
+    )
+
+
 class CompileResponse(BaseModel):
     compile_success: bool
     exit_code: int | None
@@ -188,6 +218,133 @@ def validate_name(name: str) -> PurePosixPath:
         raise HTTPException(400, f"Unsafe source path: {name}")
 
     return path
+
+
+@app.post("/api/analyze-project")
+def analyze_project(request: ProjectAnalysisRequest):
+    """Run the native Clang AST analyzer; never compile or execute project code."""
+    names = [item.name for item in request.files]
+
+    if len(set(names)) != len(names):
+        raise HTTPException(400, "Duplicate project file paths are not allowed.")
+
+    validated_files = [
+        (item, validate_name(item.name))
+        for item in request.files
+    ]
+
+    if not any(
+        relative.suffix.lower() in {".c", ".cc", ".cpp", ".cxx"}
+        for _, relative in validated_files
+    ):
+        raise HTTPException(
+            400,
+            "The project must contain at least one C/C++ source file (.c, .cc, .cpp or .cxx).",
+        )
+
+    total_bytes = sum(
+        len(item.content.encode("utf-8"))
+        for item in request.files
+    )
+    if total_bytes > MAX_ANALYSIS_SOURCE_BYTES:
+        raise HTTPException(
+            413,
+            "Total project source size exceeds the 1 MiB analysis limit.",
+        )
+
+    if not ANALYZER_BINARY.is_file():
+        raise HTTPException(
+            503,
+            "The native Clang analyzer is not built. Build it with: cmake --build build -j2",
+        )
+
+    if not ANALYSIS_SLOTS.acquire(blocking=False):
+        raise HTTPException(
+            429,
+            "A project analysis is already running. Try again shortly.",
+        )
+
+    try:
+        with tempfile.TemporaryDirectory(prefix="memora-analysis-") as temporary:
+            work = Path(temporary)
+
+            for item, relative in validated_files:
+                destination = work.joinpath(*relative.parts)
+                destination.parent.mkdir(parents=True, exist_ok=True)
+                destination.write_text(item.content, encoding="utf-8")
+
+            command = [
+                str(ANALYZER_BINARY),
+                "--project",
+                str(work),
+            ]
+
+            started = time.monotonic()
+
+            try:
+                result = subprocess.run(
+                    command,
+                    cwd=str(work),
+                    capture_output=True,
+                    text=True,
+                    timeout=MAX_ANALYSIS_TIMEOUT_SECONDS,
+                    check=False,
+                )
+            except subprocess.TimeoutExpired as exc:
+                elapsed_ms = (time.monotonic() - started) * 1000
+                raise HTTPException(
+                    408,
+                    f"Clang project analysis exceeded the {MAX_ANALYSIS_TIMEOUT_SECONDS}-second limit "
+                    f"({elapsed_ms:.0f} ms elapsed).",
+                ) from exc
+            except OSError as exc:
+                raise HTTPException(
+                    503,
+                    f"Could not start the native Clang analyzer: {exc}",
+                ) from exc
+
+            elapsed_ms = (time.monotonic() - started) * 1000
+            stdout = result.stdout or ""
+            stderr = result.stderr or ""
+
+            if len(stdout.encode("utf-8", errors="replace")) > MAX_ANALYSIS_OUTPUT_BYTES:
+                raise HTTPException(
+                    413,
+                    "Analyzer report exceeded the 8 MiB output limit.",
+                )
+
+            try:
+                analysis = __import__("json").loads(stdout)
+            except (ValueError, TypeError) as exc:
+                diagnostic = stderr[-12000:]
+                raise HTTPException(
+                    422,
+                    "Clang did not produce valid analyzer JSON. "
+                    + diagnostic,
+                ) from exc
+
+            if not isinstance(analysis, dict):
+                raise HTTPException(
+                    422,
+                    "Clang analyzer returned an unexpected JSON structure.",
+                )
+
+            return {
+                "analysis": analysis,
+                "metadata": {
+                    "engine": "Memora Clang Frontend",
+                    "analysis_mode": "static_ast",
+                    "runtime_executed": False,
+                    "exit_code": result.returncode,
+                    "wall_time_ms": round(elapsed_ms, 2),
+                    "source_file_count": len(validated_files),
+                    "source_bytes": total_bytes,
+                    "diagnostics": stderr[-12000:],
+                    "compiler_configuration": "Default C++17 compilation database; project-specific build flags are not supplied by this upload workflow.",
+                },
+            }
+    finally:
+        ANALYSIS_SLOTS.release()
 
 
 @app.get("/health")

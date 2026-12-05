@@ -1,7 +1,9 @@
 from __future__ import annotations
 
+import json
 import os
 import re
+import shlex
 import shutil
 import subprocess
 import tempfile
@@ -26,6 +28,7 @@ MAX_ANALYSIS_FILES = 64
 MAX_ANALYSIS_SOURCE_BYTES = 1024 * 1024
 MAX_ANALYSIS_OUTPUT_BYTES = 8 * 1024 * 1024
 MAX_ANALYSIS_TIMEOUT_SECONDS = 30
+MAX_COMPILATION_DATABASE_BYTES = 512 * 1024
 ANALYSIS_SLOTS = threading.BoundedSemaphore(1)
 ANALYZER_BINARY = Path(__file__).resolve().parents[2] / "build" / "memora_analyze"
 RUNNER_SLOTS = threading.BoundedSemaphore(MAX_CONCURRENT_RUNNERS)
@@ -172,17 +175,9 @@ class ProjectAnalysisRequest(BaseModel):
         min_length=1,
         max_length=MAX_ANALYSIS_FILES,
     )
-
-
-class AnalysisSourceFile(BaseModel):
-    name: str = Field(min_length=1, max_length=180)
-    content: str = Field(max_length=MAX_ANALYSIS_SOURCE_BYTES)
-
-
-class ProjectAnalysisRequest(BaseModel):
-    files: list[AnalysisSourceFile] = Field(
-        min_length=1,
-        max_length=MAX_ANALYSIS_FILES,
+    compile_commands: str | None = Field(
+        default=None,
+        max_length=MAX_COMPILATION_DATABASE_BYTES,
     )
 
 
@@ -218,6 +213,140 @@ def validate_name(name: str) -> PurePosixPath:
         raise HTTPException(400, f"Unsafe source path: {name}")
 
     return path
+
+
+def _compilation_database_for_workspace(
+    raw_database: str,
+    validated_files: list[tuple[AnalysisSourceFile, PurePosixPath]],
+    workspace: Path,
+) -> tuple[Path, int, int]:
+    """Rebase a user's compile_commands.json and add safe fallback entries.
+
+    Existing compiler arguments are retained for files that can be matched to
+    uploaded sources. Unmatched uploaded translation units receive a C++17/C
+    fallback command so a partial database cannot silently hide project files.
+    """
+    try:
+        entries = json.loads(raw_database)
+    except (ValueError, TypeError) as exc:
+        raise HTTPException(400, "compile_commands.json is not valid JSON.") from exc
+
+    if not isinstance(entries, list) or len(entries) > MAX_ANALYSIS_FILES * 4:
+        raise HTTPException(400, "compile_commands.json must be an array with at most 256 entries.")
+
+    source_files = [
+        relative for _, relative in validated_files
+        if relative.suffix.lower() in {".c", ".cc", ".cpp", ".cxx"}
+    ]
+    workspace = workspace.resolve()
+    project_root = workspace / source_files[0].parts[0] if len(source_files[0].parts) > 1 else workspace
+    project_root.mkdir(parents=True, exist_ok=True)
+    mapped_entries: list[dict] = []
+    covered: set[str] = set()
+    include_dirs = {project_root}
+
+    for _, relative in validated_files:
+        if relative.parent != PurePosixPath(".") and relative.parent.name.lower() == "include":
+            include_dirs.add((workspace / Path(*relative.parent.parts)).resolve())
+
+    for entry in entries:
+        if not isinstance(entry, dict):
+            continue
+        filename = entry.get("file")
+        directory = entry.get("directory", "")
+        if not isinstance(filename, str) or not isinstance(directory, str):
+            continue
+
+        old_file = Path(filename)
+        old_directory = Path(directory) if directory else Path(".")
+        if not old_file.is_absolute():
+            old_file = old_directory / old_file
+        old_file = Path(os.path.normpath(str(old_file)))
+
+        matched = None
+        old_root = None
+        for relative in source_files:
+            suffix_parts = relative.parts[1:] if len(relative.parts) > 1 else relative.parts
+            file_parts = old_file.parts
+            if len(file_parts) >= len(suffix_parts) and tuple(file_parts[-len(suffix_parts):]) == suffix_parts:
+                matched = relative
+                old_root = old_file
+                for _ in suffix_parts:
+                    old_root = old_root.parent
+                break
+
+        if matched is None:
+            continue
+
+        command_args = entry.get("arguments")
+        if isinstance(command_args, list) and all(isinstance(arg, str) for arg in command_args):
+            arguments = list(command_args)
+        elif isinstance(entry.get("command"), str):
+            try:
+                arguments = shlex.split(entry["command"])
+            except ValueError:
+                continue
+        else:
+            continue
+
+        old_root_text = str(old_root) if old_root else ""
+        rebased_args = []
+        for argument in arguments:
+            if old_root_text and old_root_text in argument:
+                argument = argument.replace(old_root_text, str(project_root))
+            rebased_args.append(argument)
+
+        old_dir = Path(directory) if directory else old_file.parent
+        if not old_dir.is_absolute():
+            old_dir = (old_file.parent / old_dir).resolve()
+        try:
+            relative_dir = old_dir.relative_to(old_root) if old_root else Path(".")
+        except ValueError:
+            relative_dir = Path(".")
+        new_directory = project_root / relative_dir
+        new_directory.mkdir(parents=True, exist_ok=True)
+
+        destination = (workspace / Path(*matched.parts)).resolve()
+        rebased_args = [
+            str(destination) if arg == filename else arg
+            for arg in rebased_args
+        ]
+        if not any(arg == str(destination) for arg in rebased_args):
+            rebased_args.append(str(destination))
+
+        mapped_entries.append({
+            "directory": str(new_directory),
+            "file": str(destination),
+            "arguments": rebased_args,
+        })
+        covered.add(matched.as_posix())
+
+    fallback_count = 0
+    include_args = []
+    for include_dir in sorted(include_dirs, key=str):
+        include_args.extend(["-I", str(include_dir)])
+
+    for relative in source_files:
+        key = relative.as_posix()
+        if key in covered:
+            continue
+        destination = (workspace / Path(*relative.parts)).resolve()
+        compiler = "clang" if relative.suffix.lower() == ".c" else "clang++"
+        mapped_entries.append({
+            "directory": str(workspace),
+            "file": str(destination),
+            "arguments": [compiler, "-std=c++17", *include_args, "-c", str(destination)],
+        })
+        fallback_count += 1
+
+    if not mapped_entries:
+        raise HTTPException(400, "No compilation database entries could be matched to uploaded source files.")
+
+    build_dir = workspace / ".memora-build"
+    build_dir.mkdir(parents=True, exist_ok=True)
+    database_path = build_dir / "compile_commands.json"
+    database_path.write_text(json.dumps(mapped_entries, indent=2), encoding="utf-8")
+    return build_dir, len(covered), fallback_count
 
 
 @app.post("/api/analyze-project")
@@ -273,11 +402,17 @@ def analyze_project(request: ProjectAnalysisRequest):
                 destination.parent.mkdir(parents=True, exist_ok=True)
                 destination.write_text(item.content, encoding="utf-8")
 
-            command = [
-                str(ANALYZER_BINARY),
-                "--project",
-                str(work),
-            ]
+            configured_count = 0
+            fallback_count = 0
+            command = [str(ANALYZER_BINARY)]
+            if request.compile_commands:
+                compdb_dir, configured_count, fallback_count = (
+                    _compilation_database_for_workspace(
+                        request.compile_commands, validated_files, work
+                    )
+                )
+                command.extend(["--compdb", str(compdb_dir)])
+            command.extend(["--project", str(work)])
 
             started = time.monotonic()
 
@@ -314,7 +449,7 @@ def analyze_project(request: ProjectAnalysisRequest):
                 )
 
             try:
-                analysis = __import__("json").loads(stdout)
+                analysis = json.loads(stdout)
             except (ValueError, TypeError) as exc:
                 diagnostic = stderr[-12000:]
                 raise HTTPException(
@@ -340,7 +475,14 @@ def analyze_project(request: ProjectAnalysisRequest):
                     "source_file_count": len(validated_files),
                     "source_bytes": total_bytes,
                     "diagnostics": stderr[-12000:],
-                    "compiler_configuration": "Default C++17 compilation database; project-specific build flags are not supplied by this upload workflow.",
+                    "compiler_configuration": (
+                        "Uploaded compilation database; unmatched translation units use fallback C++17 flags."
+                        if request.compile_commands
+                        else "Default C++17 flags; no project compilation database was uploaded."
+                    ),
+                    "compile_database_used": bool(request.compile_commands),
+                    "configured_translation_unit_count": configured_count,
+                    "fallback_translation_unit_count": fallback_count,
                 },
             }
     finally:

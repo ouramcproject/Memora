@@ -348,6 +348,70 @@ def test_project_analysis_runs_native_analyzer_without_docker(
     assert data["metadata"]["source_file_count"] == 2
 
 
+
+def test_project_analysis_rebases_compilation_database_and_adds_fallback_units(
+    monkeypatch, tmp_path
+):
+    analyzer = tmp_path / "memora_analyze"
+    analyzer.write_text("test analyzer placeholder")
+    monkeypatch.setattr(main, "ANALYZER_BINARY", analyzer)
+
+    def fake_run(command, **kwargs):
+        assert command[1] == "--compdb"
+        compdb_dir = Path(command[2])
+        database = __import__("json").loads(
+            (compdb_dir / "compile_commands.json").read_text()
+        )
+        assert len(database) == 2
+        configured = next(item for item in database if "main.cpp" in item["file"])
+        fallback = next(item for item in database if "extra.cpp" in item["file"])
+        assert str(tmp_path) not in configured["file"]
+        assert configured["directory"].endswith("/build")
+        project_root = Path(configured["file"]).parents[2]
+        assert any(arg.startswith("-I") and str(project_root) in arg for arg in configured["arguments"])
+        assert "extra.cpp" in fallback["file"]
+        assert "-std=c++17" in fallback["arguments"]
+        return SimpleNamespace(
+            returncode=0,
+            stdout='{"engine":"Memora Clang Frontend","functions":[]}',
+            stderr="",
+        )
+
+    monkeypatch.setattr(main.subprocess, "run", fake_run)
+    response = client.post("/api/analyze-project", json={
+        "files": [
+            {"name": "Memora/sample/src/main.cpp", "content": "int main() { return 0; }"},
+            {"name": "Memora/sample/src/extra.cpp", "content": "void extra() {}"},
+            {"name": "Memora/sample/include/value.hpp", "content": "#pragma once"},
+        ],
+        "compile_commands": __import__("json").dumps([
+            {
+                "directory": "/original/Memora/build",
+                "file": "/original/Memora/sample/src/main.cpp",
+                "command": "clang++ -I/original/Memora/sample/include -c /original/Memora/sample/src/main.cpp",
+            }
+        ]),
+    })
+
+    assert response.status_code == 200
+    metadata = response.json()["metadata"]
+    assert metadata["compile_database_used"] is True
+    assert metadata["configured_translation_unit_count"] == 1
+    assert metadata["fallback_translation_unit_count"] == 1
+
+
+def test_project_analysis_rejects_invalid_compilation_database(monkeypatch, tmp_path):
+    analyzer = tmp_path / "memora_analyze"
+    analyzer.write_text("test analyzer placeholder")
+    monkeypatch.setattr(main, "ANALYZER_BINARY", analyzer)
+
+    response = client.post("/api/analyze-project", json={
+        "files": [{"name": "main.cpp", "content": "int main() { return 0; }"}],
+        "compile_commands": "{not-json",
+    })
+    assert response.status_code == 400
+
+
 def test_project_analysis_accepts_c_source(monkeypatch, tmp_path):
     analyzer = tmp_path / "memora_analyze"
     analyzer.write_text("test analyzer placeholder")

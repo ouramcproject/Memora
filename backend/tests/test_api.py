@@ -330,11 +330,11 @@ def test_project_analysis_runs_native_analyzer_without_docker(
     response = client.post("/api/analyze-project", json={
         "files": [
             {
-                "name": "Memora/sample/src/main.cpp",
+                "name": "sample/src/main.cpp",
                 "content": "int main() { return 0; }",
             },
             {
-                "name": "Memora/sample/include/value.hpp",
+                "name": "sample/include/value.hpp",
                 "content": "#pragma once",
             },
         ],

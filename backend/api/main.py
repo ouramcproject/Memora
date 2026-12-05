@@ -19,6 +19,14 @@ MAX_FILES = 32
 MAX_SOURCE_BYTES = 256 * 1024
 MAX_STDIN_BYTES = 32 * 1024
 MAX_OUTPUT_CHARS = 48_000
+STDOUT_TRUNCATION_MARKER = "MEMORA_OUTPUT_TRUNCATED_STDOUT"
+STDERR_TRUNCATION_MARKER = "MEMORA_OUTPUT_TRUNCATED_STDERR"
+
+
+def clean_limited_output(value: str, marker: str) -> tuple[str, bool]:
+    truncated = marker in value or len(value) > MAX_OUTPUT_CHARS
+    value = value.replace(marker, "")
+    return value[:MAX_OUTPUT_CHARS], truncated
 
 ALLOWED_EXTENSIONS = {
     ".cpp", ".cc", ".cxx", ".h", ".hpp", ".hh", ".hxx"
@@ -216,21 +224,25 @@ def compile_run(request: CompileRequest):
             if isinstance(raw_stderr, bytes):
                 raw_stderr = raw_stderr.decode("utf-8", errors="replace")
 
+            stdout, stdout_truncated = clean_limited_output(
+                raw_stdout, STDOUT_TRUNCATION_MARKER
+            )
+            stderr, stderr_truncated = clean_limited_output(
+                raw_stderr, STDERR_TRUNCATION_MARKER
+            )
+
             return CompileResponse(
                 compile_success=False,
                 exit_code=None,
-                stdout=raw_stdout[:MAX_OUTPUT_CHARS],
+                stdout=stdout,
                 stderr=(
-                    raw_stderr[:MAX_OUTPUT_CHARS]
+                    stderr
                     + "\nBackend execution timed out (12-second hard limit)."
                 ),
                 timed_out=True,
                 timeout_phase="backend",
                 wall_time_ms=round(elapsed_ms, 2),
-                output_truncated=(
-                    len(raw_stdout) > MAX_OUTPUT_CHARS
-                    or len(raw_stderr) > MAX_OUTPUT_CHARS
-                ),
+                output_truncated=stdout_truncated or stderr_truncated,
             )
 
         except OSError as exc:
@@ -244,13 +256,13 @@ def compile_run(request: CompileRequest):
         raw_output = result.stdout or ""
         raw_error = result.stderr or ""
 
-        output_truncated = (
-            len(raw_output) > MAX_OUTPUT_CHARS
-            or len(raw_error) > MAX_OUTPUT_CHARS
+        output, stdout_truncated = clean_limited_output(
+            raw_output, STDOUT_TRUNCATION_MARKER
         )
-
-        output = raw_output[:MAX_OUTPUT_CHARS]
-        error = raw_error[:MAX_OUTPUT_CHARS]
+        error, stderr_truncated = clean_limited_output(
+            raw_error, STDERR_TRUNCATION_MARKER
+        )
+        output_truncated = stdout_truncated or stderr_truncated
 
         compile_success = "MEMORA_COMPILE_OK" in raw_output
         timed_out = result.returncode in (124, 137)

@@ -173,3 +173,43 @@ def test_compilation_timeout_is_identified(monkeypatch):
 def test_rejects_noncanonical_source_paths(name):
     with pytest.raises(HTTPException):
         main.validate_name(name)
+
+
+@pytest.mark.parametrize(
+    ("stream", "marker"),
+    [
+        ("stdout", main.STDOUT_TRUNCATION_MARKER),
+        ("stderr", main.STDERR_TRUNCATION_MARKER),
+    ],
+)
+def test_output_truncation_marker_is_reported_and_hidden(
+    monkeypatch, stream, marker
+):
+    monkeypatch.setattr(main.shutil, "which", lambda _: "/usr/bin/docker")
+
+    def fake_run(command, **kwargs):
+        return SimpleNamespace(
+            returncode=0,
+            stdout=(
+                "MEMORA_COMPILE_OK\\nvisible output\\n" + marker
+                if stream == "stdout"
+                else "MEMORA_COMPILE_OK\\nvisible output\\n"
+            ),
+            stderr=(
+                "diagnostic output\\n" + marker
+                if stream == "stderr"
+                else ""
+            ),
+        )
+
+    monkeypatch.setattr(main.subprocess, "run", fake_run)
+
+    response = client.post("/api/compile-run", json={
+        "files": [{"name": "main.cpp", "content": "int main(){return 0;}"}],
+    })
+
+    data = response.json()
+    assert response.status_code == 200
+    assert data["output_truncated"] is True
+    assert marker not in data["stdout"]
+    assert marker not in data["stderr"]

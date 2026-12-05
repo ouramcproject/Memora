@@ -373,7 +373,13 @@
     ];
 
     folderInput.addEventListener("change", event => {
-        loadProject(event.target.files);
+        const selected = event.target.files;
+        console.log("Memora folder picker:", {
+            receivedFiles: selected ? selected.length : 0,
+            firstFile: selected?.[0]?.webkitRelativePath || selected?.[0]?.name || "none"
+        });
+        status.textContent = `Folder selected: browser supplied ${selected.length} files. Filtering C/C++ files...`;
+        loadProject(selected);
     });
 
     filesInput.addEventListener("change", event => {

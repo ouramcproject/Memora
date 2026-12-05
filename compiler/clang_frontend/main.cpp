@@ -42,6 +42,15 @@ llvm::json::Array FunctionComplexity;
 llvm::json::Array FunctionCallEdges;
 llvm::json::Array Variables;
 llvm::json::Array AllocationEvents;
+llvm::json::Array PointerEvents;
+llvm::json::Array PointerRelationships;
+llvm::json::Array PointerCallFlows;
+llvm::json::Array PointerWarnings;
+
+std::unordered_set<std::string> SeenPointerEvents;
+std::unordered_set<std::string> SeenPointerRelationships;
+std::unordered_set<std::string> SeenPointerCallFlows;
+std::unordered_set<std::string> SeenPointerWarnings;
 llvm::json::Array Namespaces;
 llvm::json::Array Inheritance;
 llvm::json::Array TypeDependencies;
@@ -65,12 +74,22 @@ llvm::json::Object sourceLocation(
         return result;
     }
 
-    auto presumed = sourceManager.getPresumedLoc(
-        sourceManager.getExpansionLoc(location)
-    );
+    const clang::SourceLocation expansion =
+        sourceManager.getExpansionLoc(location);
+
+    if (expansion.isInvalid() ||
+        sourceManager.isInSystemHeader(expansion)) {
+        return result;
+    }
+
+    auto presumed = sourceManager.getPresumedLoc(expansion);
 
     if (presumed.isValid()) {
-        result["file"] = presumed.getFilename();
+        const char* filename = presumed.getFilename();
+
+        if (filename && *filename)
+            result["file"] = std::string(filename);
+
         result["line"] = static_cast<int64_t>(presumed.getLine());
         result["column"] = static_cast<int64_t>(presumed.getColumn());
     }
@@ -827,6 +846,38 @@ public:
         return true;
     }
 
+    bool VisitParmVarDecl(clang::ParmVarDecl* declaration) {
+        if (!declaration || declaration->isImplicit())
+            return true;
+
+        if (sourceManager.isInSystemHeader(
+                sourceManager.getExpansionLoc(declaration->getLocation()))) {
+            return true;
+        }
+
+        clang::QualType type = declaration->getType();
+        if (!type->isPointerType() && !type->isReferenceType())
+            return true;
+
+        const auto location = declaration->getLocation();
+        const std::string key = sourceKey(location) + ":parameter";
+
+        if (!SeenPointerEvents.insert(key).second)
+            return true;
+
+        llvm::json::Object event;
+        event["kind"] = type->isPointerType()
+            ? "pointer_parameter" : "reference_parameter";
+        event["name"] = declaration->getNameAsString();
+        event["type"] = type.getAsString();
+        event["function"] = currentFunctionName;
+        event["location"] = sourceLocation(location, sourceManager);
+        event["evidence"] = "static_ast";
+        event["runtime_confirmed"] = false;
+        PointerEvents.push_back(std::move(event));
+        return true;
+    }
+
     bool VisitVarDecl(clang::VarDecl* declaration) {
 
         if (llvm::isa<clang::ParmVarDecl>(declaration) ||
@@ -853,6 +904,42 @@ public:
         item["type"] = type.getAsString();
         item["is_pointer"] = type->isPointerType();
         item["is_reference"] = type->isReferenceType();
+
+        if (type->isPointerType() || type->isReferenceType()) {
+            const std::string key =
+                sourceKey(declaration->getLocation()) + ":declaration";
+
+            if (SeenPointerEvents.insert(key).second) {
+                llvm::json::Object event;
+                event["kind"] = type->isPointerType()
+                    ? "pointer_declaration" : "reference_declaration";
+                event["name"] = declaration->getNameAsString();
+                event["qualified_name"] =
+                    declaration->getQualifiedNameAsString();
+                event["type"] = type.getAsString();
+                event["function"] = currentFunctionName;
+                event["is_global"] = declaration->hasGlobalStorage();
+                event["location"] = sourceLocation(
+                    declaration->getLocation(), sourceManager
+                );
+                event["evidence"] = "static_ast";
+                event["runtime_confirmed"] = false;
+
+                if (declaration->hasInit()) {
+                    const clang::Expr* init =
+                        declaration->getInit()->IgnoreParenImpCasts();
+                    event["initializer_kind"] =
+                        llvm::isa<clang::CXXNullPtrLiteralExpr>(init)
+                            ? "null"
+                            : "initialized_expression";
+                } else {
+                    event["initializer_kind"] = "uninitialized";
+                }
+
+                PointerEvents.push_back(std::move(event));
+            }
+        }
+
         if (declaration->hasInit()) {
             const clang::Expr* initializer =
                 declaration->getInit()->IgnoreParenImpCasts();
@@ -923,24 +1010,86 @@ public:
     }
 
     bool VisitBinaryOperator(clang::BinaryOperator* expression) {
-        if (!expression || !expression->isAssignmentOp())
+        if (!expression)
             return true;
 
-        const auto* lhs = llvm::dyn_cast<clang::DeclRefExpr>(
-            expression->getLHS()->IgnoreParenImpCasts()
-        );
+        if (sourceManager.isInSystemHeader(
+                sourceManager.getExpansionLoc(expression->getExprLoc()))) {
+            return true;
+        }
+
+        const clang::Expr* lhsExpr =
+            expression->getLHS()->IgnoreParenImpCasts();
+        const clang::Expr* rhs =
+            expression->getRHS()->IgnoreParenImpCasts();
+
+        // Pointer null comparisons.
+        if (expression->isComparisonOp() &&
+            (lhsExpr->getType()->isPointerType() ||
+             rhs->getType()->isPointerType())) {
+            const bool nullComparison =
+                llvm::isa<clang::CXXNullPtrLiteralExpr>(lhsExpr) ||
+                llvm::isa<clang::CXXNullPtrLiteralExpr>(rhs) ||
+                (llvm::isa<clang::IntegerLiteral>(lhsExpr) &&
+                 llvm::cast<clang::IntegerLiteral>(lhsExpr)->getValue() == 0) ||
+                (llvm::isa<clang::IntegerLiteral>(rhs) &&
+                 llvm::cast<clang::IntegerLiteral>(rhs)->getValue() == 0);
+
+            if (nullComparison) {
+                const std::string key =
+                    sourceKey(expression->getExprLoc()) + ":null_check";
+
+                if (SeenPointerEvents.insert(key).second) {
+                    llvm::json::Object event;
+                    event["kind"] = "null_check";
+                    event["function"] = currentFunctionName;
+                    event["location"] = sourceLocation(
+                        expression->getExprLoc(), sourceManager
+                    );
+                    event["evidence"] = "static_ast";
+                    event["runtime_confirmed"] = false;
+                    PointerEvents.push_back(std::move(event));
+                }
+            }
+        }
+
+        // Pointer arithmetic.
+        if ((expression->getOpcode() == clang::BO_Add ||
+             expression->getOpcode() == clang::BO_Sub) &&
+            (lhsExpr->getType()->isPointerType() ||
+             rhs->getType()->isPointerType())) {
+            const std::string key =
+                sourceKey(expression->getExprLoc()) + ":pointer_arithmetic";
+
+            if (SeenPointerEvents.insert(key).second) {
+                llvm::json::Object event;
+                event["kind"] = "pointer_arithmetic";
+                event["function"] = currentFunctionName;
+                event["location"] = sourceLocation(
+                    expression->getExprLoc(), sourceManager
+                );
+                event["evidence"] = "static_ast";
+                event["runtime_confirmed"] = false;
+                PointerEvents.push_back(std::move(event));
+            }
+        }
+
+        if (!expression->isAssignmentOp())
+            return true;
+
+        const auto* lhs =
+            llvm::dyn_cast<clang::DeclRefExpr>(lhsExpr);
 
         if (!lhs)
             return true;
 
-        const clang::Expr* rhs =
-            expression->getRHS()->IgnoreParenImpCasts();
+        const clang::ValueDecl* lhsDecl = lhs->getDecl();
+        const clang::QualType lhsType = lhsDecl->getType();
 
         bool isAllocation = llvm::isa<clang::CXXNewExpr>(rhs);
 
         if (const auto* call = llvm::dyn_cast<clang::CallExpr>(rhs)) {
             const clang::FunctionDecl* callee = call->getDirectCallee();
-
             if (callee) {
                 const std::string name = callee->getNameAsString();
                 isAllocation = name == "malloc" ||
@@ -950,13 +1099,230 @@ public:
 
         if (isAllocation) {
             AllocationOwnerByLocation[sourceKey(rhs->getExprLoc())] =
-                lhs->getDecl()->getNameAsString();
+                lhsDecl->getNameAsString();
+        }
+
+        if (lhsType->isPointerType() || lhsType->isReferenceType()) {
+            const std::string key =
+                sourceKey(expression->getExprLoc()) + ":assignment";
+
+            if (SeenPointerEvents.insert(key).second) {
+                llvm::json::Object event;
+                event["kind"] = "pointer_assignment";
+                event["target"] = lhsDecl->getNameAsString();
+                event["function"] = currentFunctionName;
+                event["target_type"] = lhsType.getAsString();
+                event["location"] = sourceLocation(
+                    expression->getExprLoc(), sourceManager
+                );
+                event["evidence"] = "static_ast";
+                event["runtime_confirmed"] = false;
+                PointerEvents.push_back(std::move(event));
+            }
+
+            const clang::ValueDecl* sourceDecl =
+                getReferencedPointerDecl(rhs);
+
+            if (sourceDecl) {
+                llvm::json::Object relationship;
+                relationship["source"] = lhsDecl->getNameAsString();
+                relationship["target"] = sourceDecl->getNameAsString();
+                relationship["function"] = currentFunctionName;
+                relationship["relationship"] = "possible_alias";
+                relationship["location"] = sourceLocation(
+                    expression->getExprLoc(), sourceManager
+                );
+                relationship["evidence"] = "static_ast";
+                relationship["runtime_confirmed"] = false;
+
+                const std::string relationshipKey =
+                    sourceKey(expression->getExprLoc()) + ":alias";
+
+                if (SeenPointerRelationships.insert(
+                        relationshipKey).second) {
+                    PointerRelationships.push_back(
+                        std::move(relationship)
+                    );
+                }
+            }
+        }
+
+        return true;
+    }
+
+    bool VisitUnaryOperator(clang::UnaryOperator* expression) {
+        if (!expression)
+            return true;
+
+        if (sourceManager.isInSystemHeader(
+                sourceManager.getExpansionLoc(expression->getExprLoc()))) {
+            return true;
+        }
+
+        const auto opcode = expression->getOpcode();
+        const bool relevant =
+            opcode == clang::UO_Deref ||
+            opcode == clang::UO_AddrOf ||
+            opcode == clang::UO_PreInc ||
+            opcode == clang::UO_PostInc ||
+            opcode == clang::UO_PreDec ||
+            opcode == clang::UO_PostDec;
+
+        if (!relevant)
+            return true;
+
+        std::string kind;
+        switch (opcode) {
+            case clang::UO_Deref: kind = "dereference"; break;
+            case clang::UO_AddrOf: kind = "address_of"; break;
+            case clang::UO_PreInc:
+            case clang::UO_PostInc:
+            case clang::UO_PreDec:
+            case clang::UO_PostDec:
+                kind = "pointer_increment_decrement";
+                break;
+            default: return true;
+        }
+
+        const std::string key =
+            sourceKey(expression->getExprLoc()) + ":" + kind;
+
+        if (SeenPointerEvents.insert(key).second) {
+            llvm::json::Object event;
+            event["kind"] = kind;
+            event["function"] = currentFunctionName;
+            event["location"] = sourceLocation(
+                expression->getExprLoc(), sourceManager
+            );
+            event["evidence"] = "static_ast";
+            event["runtime_confirmed"] = false;
+
+            if (const auto* reference =
+                    llvm::dyn_cast<clang::DeclRefExpr>(
+                        expression->getSubExpr()->IgnoreParenImpCasts())) {
+                event["variable"] =
+                    reference->getDecl()->getNameAsString();
+            }
+
+            PointerEvents.push_back(std::move(event));
+        }
+
+        if (opcode == clang::UO_Deref) {
+            const clang::ValueDecl* variable =
+                getReferencedPointerDecl(expression->getSubExpr());
+
+            if (variable) {
+                llvm::json::Object warning;
+                warning["kind"] = "possible_null_dereference";
+                warning["variable"] = variable->getNameAsString();
+                warning["function"] = currentFunctionName;
+                warning["location"] = sourceLocation(
+                    expression->getExprLoc(), sourceManager
+                );
+                warning["confidence"] = "low";
+                warning["explanation"] =
+                    "A pointer is dereferenced. This structural analysis "
+                    "does not prove that the pointer is null.";
+                warning["recommendation"] =
+                    "Validate the pointer's value and lifetime before use.";
+                warning["evidence"] = "static_ast";
+                warning["runtime_confirmed"] = false;
+                warning["limitation"] =
+                    "Path-sensitive null-state analysis is not performed.";
+
+                const std::string warningKey =
+                    sourceKey(expression->getExprLoc()) + ":null_deref";
+
+                if (SeenPointerWarnings.insert(warningKey).second)
+                    PointerWarnings.push_back(std::move(warning));
+            }
+        }
+
+        return true;
+    }
+
+    bool VisitReturnStmt(clang::ReturnStmt* statement) {
+        if (!statement || !statement->getRetValue())
+            return true;
+
+        if (sourceManager.isInSystemHeader(
+                sourceManager.getExpansionLoc(statement->getReturnLoc()))) {
+            return true;
+        }
+
+        const clang::Expr* value =
+            statement->getRetValue()->IgnoreParenImpCasts();
+
+        const clang::ValueDecl* referenced =
+            getReferencedPointerDecl(value);
+
+        const bool returnsAddress =
+            llvm::isa<clang::UnaryOperator>(value) &&
+            llvm::cast<clang::UnaryOperator>(value)->getOpcode() ==
+                clang::UO_AddrOf;
+
+        if (referenced) {
+            const auto* variable =
+                llvm::dyn_cast<clang::VarDecl>(referenced);
+
+            if (variable && variable->hasLocalStorage() &&
+                !llvm::isa<clang::ParmVarDecl>(variable)) {
+                llvm::json::Object warning;
+                warning["kind"] = "returns_address_of_local";
+                warning["variable"] = variable->getNameAsString();
+                warning["function"] = currentFunctionName;
+                warning["location"] = sourceLocation(
+                    statement->getReturnLoc(), sourceManager
+                );
+                warning["confidence"] = "high";
+                warning["explanation"] =
+                    "The return expression refers to a local variable "
+                    "whose lifetime ends when the function returns.";
+                warning["recommendation"] =
+                    "Return an owning value, use suitable static storage, "
+                    "or return a pointer/reference with a valid lifetime.";
+                warning["evidence"] = "static_ast";
+                warning["runtime_confirmed"] = false;
+                warning["limitation"] =
+                    "The analysis does not model custom lifetime extensions "
+                    "or external ownership protocols.";
+
+                const std::string key =
+                    sourceKey(statement->getReturnLoc()) + ":local_return";
+
+                if (SeenPointerWarnings.insert(key).second)
+                    PointerWarnings.push_back(std::move(warning));
+            }
+        }
+
+        if (returnsAddress) {
+            const std::string key =
+                sourceKey(statement->getReturnLoc()) + ":address_return";
+
+            if (SeenPointerEvents.insert(key).second) {
+                llvm::json::Object event;
+                event["kind"] = "return_address_expression";
+                event["function"] = currentFunctionName;
+                event["location"] = sourceLocation(
+                    statement->getReturnLoc(), sourceManager
+                );
+                event["evidence"] = "static_ast";
+                event["runtime_confirmed"] = false;
+                PointerEvents.push_back(std::move(event));
+            }
         }
 
         return true;
     }
 
     bool VisitCallExpr(clang::CallExpr* expression) {
+        if (!expression)
+            return true;
+
+        if (sourceManager.isInSystemHeader(
+                sourceManager.getExpansionLoc(expression->getExprLoc()))) {
+            return true;
+        }
 
         // Record statically resolvable caller-to-callee relationships.
         if (const auto* directCallee = expression->getDirectCallee()) {
@@ -991,6 +1357,90 @@ public:
         const clang::FunctionDecl* callee = expression->getDirectCallee();
         if (!callee)
             return true;
+
+        // Map pointer/reference arguments to the corresponding callee
+        // parameters. This is a static call-site relationship, not proof
+        // of ownership transfer or runtime mutation.
+        for (unsigned i = 0;
+             i < expression->getNumArgs() &&
+             i < callee->getNumParams(); ++i) {
+            const clang::ParmVarDecl* parameter = callee->getParamDecl(i);
+            const clang::QualType parameterType = parameter->getType();
+
+            if (!parameterType->isPointerType() &&
+                !parameterType->isReferenceType())
+                continue;
+
+            const clang::Expr* argument =
+                expression->getArg(i)->IgnoreParenImpCasts();
+
+            const clang::ValueDecl* argumentDecl =
+                getReferencedPointerDecl(argument);
+
+            llvm::json::Object flow;
+            flow["caller"] = currentFunctionName;
+            flow["callee"] = callee->getQualifiedNameAsString();
+            flow["argument_index"] = static_cast<std::int64_t>(i);
+            flow["parameter"] = parameter->getNameAsString();
+            flow["parameter_type"] = parameterType.getAsString();
+            flow["argument_type"] =
+                argument->getType().getAsString();
+            flow["passing_mode"] = parameterType->isPointerType()
+                ? "pointer" : "reference";
+            flow["possible_caller_memory_modification"] =
+                parameterType->isReferenceType()
+                    ? !parameterType.getNonReferenceType().isConstQualified()
+                    : !parameterType->getPointeeType().isConstQualified();
+
+            if (argumentDecl)
+                flow["argument_variable"] =
+                    argumentDecl->getNameAsString();
+
+            flow["location"] = sourceLocation(
+                expression->getExprLoc(), sourceManager
+            );
+            flow["evidence"] = "static_ast";
+            flow["runtime_confirmed"] = false;
+            flow["ownership_transfer"] = "unknown";
+            flow["limitation"] =
+                "Passing a pointer or reference does not establish "
+                "whether the callee stores, frees, mutates, or takes "
+                "ownership of the referenced object.";
+
+            const std::string flowKey =
+                sourceKey(expression->getExprLoc()) + ":" +
+                std::to_string(i) + ":call_flow";
+
+            if (SeenPointerCallFlows.insert(flowKey).second)
+                PointerCallFlows.push_back(std::move(flow));
+
+            if (argumentDecl) {
+                llvm::json::Object relationship;
+                relationship["source"] =
+                    currentFunctionName + "::" +
+                    argumentDecl->getNameAsString();
+                relationship["target"] =
+                    callee->getQualifiedNameAsString() + "::" +
+                    parameter->getNameAsString();
+                relationship["relationship"] = "argument_to_parameter";
+                relationship["location"] = sourceLocation(
+                    expression->getExprLoc(), sourceManager
+                );
+                relationship["evidence"] = "static_ast";
+                relationship["runtime_confirmed"] = false;
+
+                const std::string relationshipKey =
+                    sourceKey(expression->getExprLoc()) + ":" +
+                    std::to_string(i) + ":call_relationship";
+
+                if (SeenPointerRelationships.insert(
+                        relationshipKey).second) {
+                    PointerRelationships.push_back(
+                        std::move(relationship)
+                    );
+                }
+            }
+        }
 
         const std::string name = callee->getNameAsString();
 
@@ -1027,6 +1477,37 @@ public:
     }
 
 private:
+    const clang::ValueDecl* getReferencedPointerDecl(
+        const clang::Expr* expression) const {
+
+        if (!expression)
+            return nullptr;
+
+        expression = expression->IgnoreParenImpCasts();
+
+        while (const auto* unary =
+                   llvm::dyn_cast<clang::UnaryOperator>(expression)) {
+            if (unary->getOpcode() != clang::UO_AddrOf &&
+                unary->getOpcode() != clang::UO_Deref)
+                break;
+            expression = unary->getSubExpr()->IgnoreParenImpCasts();
+        }
+
+        if (const auto* reference =
+                llvm::dyn_cast<clang::DeclRefExpr>(expression))
+            return llvm::dyn_cast<clang::ValueDecl>(
+                reference->getDecl()
+            );
+
+        if (const auto* member =
+                llvm::dyn_cast<clang::MemberExpr>(expression))
+            return llvm::dyn_cast<clang::ValueDecl>(
+                member->getMemberDecl()
+            );
+
+        return nullptr;
+    }
+
     void addAllocationEvent(
         const clang::Expr* expression,
         const std::string& operation,
@@ -5661,6 +6142,11 @@ projectGraph["integrity"] = std::move(integrity);
 
 projectGraph["nodes"] = std::move(projectNodes);
 projectGraph["edges"] = std::move(projectEdges);
+
+output["pointer_events"] = std::move(PointerEvents);
+output["pointer_relationships"] = std::move(PointerRelationships);
+output["pointer_call_flows"] = std::move(PointerCallFlows);
+output["pointer_warnings"] = std::move(PointerWarnings);
 
 output["project_graph"] = std::move(projectGraph);
 

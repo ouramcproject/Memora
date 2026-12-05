@@ -131,6 +131,14 @@ if(NOT EMSCRIPTEN)
     )
 
     add_test(
+        NAME MemoraPointerInterproceduralTests
+        COMMAND ${Python3_EXECUTABLE}
+            ${CMAKE_SOURCE_DIR}/tests/test_pointer_interprocedural.py
+            $<TARGET_FILE:memora_analyze>
+            ${CMAKE_SOURCE_DIR}/tests/fixtures/pointer_interprocedural.cpp
+    )
+
+    add_test(
         NAME MemoraClangMultiFileTests
         COMMAND ${Python3_EXECUTABLE}
             ${CMAKE_SOURCE_DIR}/tests/test_clang_multifile.py

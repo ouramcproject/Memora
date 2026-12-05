@@ -367,7 +367,8 @@ def test_project_analysis_rebases_compilation_database_and_adds_fallback_units(
         fallback = next(item for item in database if "extra.cpp" in item["file"])
         assert str(tmp_path) not in configured["file"]
         assert configured["directory"].endswith("/build")
-        assert any(arg.startswith("-I") and str(tmp_path) in arg for arg in configured["arguments"])
+        workspace_root = Path(configured["file"]).parents[3]
+        assert any(arg.startswith("-I") and str(workspace_root) in arg for arg in configured["arguments"])
         assert "extra.cpp" in fallback["file"]
         assert "-std=c++17" in fallback["arguments"]
         return SimpleNamespace(
@@ -387,7 +388,7 @@ def test_project_analysis_rebases_compilation_database_and_adds_fallback_units(
             {
                 "directory": "/original/Memora/build",
                 "file": "/original/Memora/sample/src/main.cpp",
-                "command": "clang++ -I/original/sample/include -c /original/Memora/sample/src/main.cpp",
+                "command": "clang++ -I/original/Memora/sample/include -c /original/Memora/sample/src/main.cpp",
             }
         ]),
     })

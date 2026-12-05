@@ -239,9 +239,11 @@ def _compilation_database_for_workspace(
         if relative.suffix.lower() in {".c", ".cc", ".cpp", ".cxx"}
     ]
     workspace = workspace.resolve()
+    project_root = workspace / source_files[0].parts[0] if len(source_files[0].parts) > 1 else workspace
+    project_root.mkdir(parents=True, exist_ok=True)
     mapped_entries: list[dict] = []
     covered: set[str] = set()
-    include_dirs = {workspace}
+    include_dirs = {project_root}
 
     for _, relative in validated_files:
         if relative.parent != PurePosixPath(".") and relative.parent.name.lower() == "include":
@@ -291,7 +293,7 @@ def _compilation_database_for_workspace(
         rebased_args = []
         for argument in arguments:
             if old_root_text and old_root_text in argument:
-                argument = argument.replace(old_root_text, str(workspace))
+                argument = argument.replace(old_root_text, str(project_root))
             rebased_args.append(argument)
 
         old_dir = Path(directory) if directory else old_file.parent
@@ -301,7 +303,7 @@ def _compilation_database_for_workspace(
             relative_dir = old_dir.relative_to(old_root) if old_root else Path(".")
         except ValueError:
             relative_dir = Path(".")
-        new_directory = workspace / relative_dir
+        new_directory = project_root / relative_dir
         new_directory.mkdir(parents=True, exist_ok=True)
 
         destination = (workspace / Path(*matched.parts)).resolve()

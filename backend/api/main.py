@@ -26,7 +26,7 @@ MAX_REQUEST_BODY_BYTES = 2 * 1024 * 1024
 MAX_CONCURRENT_RUNNERS = 2
 MAX_ANALYSIS_FILES = 64
 MAX_ANALYSIS_SOURCE_BYTES = 1024 * 1024
-MAX_ANALYSIS_OUTPUT_BYTES = 8 * 1024 * 1024
+MAX_ANALYSIS_OUTPUT_BYTES = 32 * 1024 * 1024
 MAX_ANALYSIS_TIMEOUT_SECONDS = 30
 MAX_COMPILATION_DATABASE_BYTES = 512 * 1024
 ANALYSIS_SLOTS = threading.BoundedSemaphore(1)
@@ -445,7 +445,7 @@ def analyze_project(request: ProjectAnalysisRequest):
             if len(stdout.encode("utf-8", errors="replace")) > MAX_ANALYSIS_OUTPUT_BYTES:
                 raise HTTPException(
                     413,
-                    "Analyzer report exceeded the 8 MiB output limit.",
+                    "Analyzer report exceeded the 32 MiB output limit.",
                 )
 
             try:

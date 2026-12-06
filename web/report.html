@@ -617,16 +617,51 @@ $("jsonExport").addEventListener("click", () => {
 
 $("printReport").addEventListener("click", () => window.print());
 
-    // Load a report passed from Project Workspace, if present.
-    try {
-        const pending = localStorage.getItem("memoraAnalyzerReport");
+    function openMemoraReportDB() {
+        return new Promise((resolve, reject) => {
+            const request = indexedDB.open("MemoraReports", 1);
+            request.onupgradeneeded = () => {
+                request.result.createObjectStore("reports");
+            };
+            request.onsuccess = () => resolve(request.result);
+            request.onerror = () => reject(request.error);
+        });
+    }
 
-        if (pending) {
-            localStorage.removeItem("memoraAnalyzerReport");
+    async function takeAnalyzerReport() {
+        const db = await openMemoraReportDB();
+        return new Promise((resolve, reject) => {
+            const transaction = db.transaction("reports", "readwrite");
+            const store = transaction.objectStore("reports");
+            let envelope;
 
-            const envelope = JSON.parse(pending);
+            const request = store.get("latest");
+            request.onsuccess = () => {
+                envelope = request.result;
+                if (envelope !== undefined) store.delete("latest");
+            };
+
+            transaction.oncomplete = () => {
+                db.close();
+                resolve(envelope);
+            };
+            transaction.onerror = () => {
+                db.close();
+                reject(transaction.error);
+            };
+            transaction.onabort = () => {
+                db.close();
+                reject(transaction.error);
+            };
+        });
+    }
+
+    (async () => {
+        try {
+            const envelope = await takeAnalyzerReport();
+            if (!envelope) return;
+
             const parsed = envelope.analysis;
-
             if (!isObject(parsed)) {
                 throw new Error("The saved analyzer result is not a JSON object.");
             }
@@ -650,13 +685,13 @@ $("printReport").addEventListener("click", () => window.print());
             ]) {
                 $(id).disabled = false;
             }
+        } catch (error) {
+            $("status").className = "status error";
+            $("status").textContent =
+                "Unable to open the workspace analysis: " + error.message;
         }
-    } catch (error) {
-        localStorage.removeItem("memoraAnalyzerReport");
-        $("status").className = "status error";
-        $("status").textContent =
-            "Unable to open the workspace analysis: " + error.message;
-    }
+    })();
+
 
 </script>
 </body>

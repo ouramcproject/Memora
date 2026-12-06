@@ -435,6 +435,38 @@
             );
     }
 
+
+    function openMemoraReportDB() {
+        return new Promise((resolve, reject) => {
+            const request = indexedDB.open("MemoraReports", 1);
+            request.onupgradeneeded = () => {
+                request.result.createObjectStore("reports");
+            };
+            request.onsuccess = () => resolve(request.result);
+            request.onerror = () => reject(request.error);
+        });
+    }
+
+    async function saveAnalyzerReport(envelope) {
+        const db = await openMemoraReportDB();
+        return new Promise((resolve, reject) => {
+            const transaction = db.transaction("reports", "readwrite");
+            transaction.objectStore("reports").put(envelope, "latest");
+            transaction.oncomplete = () => {
+                db.close();
+                resolve();
+            };
+            transaction.onerror = () => {
+                db.close();
+                reject(transaction.error);
+            };
+            transaction.onabort = () => {
+                db.close();
+                reject(transaction.error);
+            };
+        });
+    }
+
     async function runClangAnalysis() {
         if (projectFiles.length === 0) {
             status.textContent = "Select a project before running analysis.";
@@ -491,16 +523,13 @@
                 throw new Error("Backend response did not contain analyzer JSON.");
             }
 
-            localStorage.setItem(
-                "memoraAnalyzerReport",
-                JSON.stringify({
-                    analysis: payload.analysis,
-                    metadata: payload.metadata || {},
-                    projectName: projectFiles[0].webkitRelativePath
-                        ? projectFiles[0].webkitRelativePath.split("/")[0]
-                        : "Uploaded C/C++ project"
-                })
-            );
+            await saveAnalyzerReport({
+                analysis: payload.analysis,
+                metadata: payload.metadata || {},
+                projectName: projectFiles[0].webkitRelativePath
+                    ? projectFiles[0].webkitRelativePath.split("/")[0]
+                    : "Uploaded C/C++ project"
+            });
 
             status.textContent =
                 `Clang analysis completed in ${payload.metadata?.wall_time_ms ?? "?"} ms. Opening Engineering Report...`;

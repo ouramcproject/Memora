@@ -129,3 +129,7 @@ Memora is developed as a CSE-AIML engineering project with an emphasis on C++, m
 ## License
 
 Add a license before distributing or reusing this project publicly.
+
+## Final Submission Material
+
+The consolidated project report, live demonstration script, viva preparation, and submission checklist are available in [docs/FINAL_SUBMISSION_PACK.md](docs/FINAL_SUBMISSION_PACK.md).

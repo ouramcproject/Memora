@@ -538,7 +538,9 @@ public:
         const std::string previousFunction = currentFunctionName;
         const std::string previousFunctionKey = currentFunctionKey;
         const std::int64_t previousLoopDepth = currentLoopDepth;
+        const clang::FunctionDecl* previousFunctionDecl = currentFunctionDecl;
 
+        currentFunctionDecl = declaration;
         currentFunctionName = declaration->getQualifiedNameAsString();
         currentFunctionKey = sourceKey(declaration->getLocation());
         currentLoopDepth = 0;
@@ -546,6 +548,7 @@ public:
         const bool result =
             clang::RecursiveASTVisitor<MemoraVisitor>::
                 TraverseFunctionDecl(declaration);
+        currentFunctionDecl = previousFunctionDecl;
 
         if (declaration->doesThisDeclarationHaveABody() &&
             !sourceManager.isInSystemHeader(
@@ -1261,11 +1264,17 @@ public:
             llvm::cast<clang::UnaryOperator>(value)->getOpcode() ==
                 clang::UO_AddrOf;
 
-        if (referenced) {
+        if (referenced && currentFunctionDecl) {
             const auto* variable =
                 llvm::dyn_cast<clang::VarDecl>(referenced);
+            const clang::QualType returnType =
+                currentFunctionDecl->getReturnType();
+            const bool returnsLocalStorage =
+                returnType->isReferenceType() ||
+                (returnType->isPointerType() && returnsAddress);
 
-            if (variable && variable->hasLocalStorage() &&
+            if (returnsLocalStorage && variable &&
+                variable->hasLocalStorage() &&
                 !llvm::isa<clang::ParmVarDecl>(variable)) {
                 llvm::json::Object warning;
                 warning["kind"] = "returns_address_of_local";
@@ -1477,6 +1486,8 @@ public:
     }
 
 private:
+    const clang::FunctionDecl* currentFunctionDecl = nullptr;
+
     const clang::ValueDecl* getReferencedPointerDecl(
         const clang::Expr* expression) const {
 

@@ -402,12 +402,38 @@
             file.name.toLowerCase() === "compile_commands.json"
         ) || null;
 
+        const excludedDirectories = new Set([
+            ".git",
+            ".venv",
+            "venv",
+            "env",
+            "node_modules",
+            "build",
+            "dist",
+            "__pycache__",
+            ".pytest_cache",
+            ".mypy_cache",
+            ".cache",
+            "cmakefiles"
+        ]);
+
         projectFiles = selectedFiles
             .filter(file => {
-                const name = file.name.toLowerCase();
+                const path = (
+                    file.webkitRelativePath || file.name
+                ).toLowerCase();
+
+                const directories = path.split("/").slice(0, -1);
+
+                if (directories.some(directory =>
+                    excludedDirectories.has(directory) ||
+                    directory.startsWith("cmake-build-")
+                )) {
+                    return false;
+                }
 
                 return supportedExtensions.some(extension =>
-                    name.endsWith(extension)
+                    path.endsWith(extension)
                 );
             })
             .sort((a, b) =>

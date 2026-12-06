@@ -1304,6 +1304,43 @@ public:
             }
         }
 
+        if (referenced && currentFunctionDecl) {
+            const clang::QualType returnType =
+                currentFunctionDecl->getReturnType();
+
+            if (returnType->isPointerType() ||
+                returnType->isReferenceType()) {
+                llvm::json::Object relationship;
+                relationship["source"] = currentFunctionName;
+                relationship["target"] =
+                    referenced->getQualifiedNameAsString();
+                relationship["relationship"] =
+                    returnType->isPointerType()
+                        ? "returns_pointer_to"
+                        : "returns_reference_to";
+                relationship["location"] = sourceLocation(
+                    statement->getReturnLoc(), sourceManager
+                );
+                relationship["evidence"] = "static_ast";
+                relationship["runtime_confirmed"] = false;
+                relationship["limitation"] =
+                    "The return relationship identifies the referenced "
+                    "declaration, but does not prove the pointee's runtime "
+                    "lifetime or ownership.";
+
+                const std::string relationshipKey =
+                    sourceKey(statement->getReturnLoc()) +
+                    ":return_relationship";
+
+                if (SeenPointerRelationships.insert(
+                        relationshipKey).second) {
+                    PointerRelationships.push_back(
+                        std::move(relationship)
+                    );
+                }
+            }
+        }
+
         if (returnsAddress) {
             const std::string key =
                 sourceKey(statement->getReturnLoc()) + ":address_return";
@@ -4572,6 +4609,11 @@ for (const auto& entry : functionStats) {
         std::int64_t memoryEventCount = 0;
         std::int64_t memoryWarningCount = 0;
 
+        bool pointerWarningsAvailable = false;
+        std::int64_t pointerWarningCount = 0;
+        std::int64_t highConfidencePointerWarningCount = 0;
+        std::int64_t lowConfidencePointerWarningCount = 0;
+
         std::int64_t incomingCalls = 0;
         std::int64_t outgoingCalls = 0;
 
@@ -4675,6 +4717,40 @@ for (const auto& entry : functionStats) {
             readInteger(summary, "warning_count");
     }
 
+    // Merge pointer warnings by exact source file and function identity.
+    // Confidence is retained: a high-confidence lifetime defect is treated
+    // differently from a low-confidence structural dereference indicator.
+    {
+        // Profiles are built before pointer_warnings is moved into output.
+        // Read the in-memory warning collection directly.
+        const auto* pointerWarnings = &PointerWarnings;
+        for (const auto& value : *pointerWarnings) {
+            const auto* warning = value.getAsObject();
+            if (!warning)
+                continue;
+
+            auto name = warning->getString("function");
+            const auto* location = warning->getObject("location");
+            auto file = location
+                ? location->getString("file")
+                : std::optional<llvm::StringRef>();
+
+            if (!name || !file)
+                continue;
+
+            auto& profile = getProfile(file->str(), name->str());
+            profile.pointerWarningsAvailable = true;
+            ++profile.pointerWarningCount;
+
+            auto confidence = warning->getString("confidence");
+            if (confidence && confidence->equals("high")) {
+                ++profile.highConfidencePointerWarningCount;
+            } else if (confidence && confidence->equals("low")) {
+                ++profile.lowConfidencePointerWarningCount;
+            }
+        }
+    }
+
     // Call graph nodes are keyed by qualified function name. Their counts
     // aggregate observations across analyzed translation units.
     if (const auto* callGraph = output.getObject("function_call_graph")) {
@@ -4766,6 +4842,17 @@ for (const auto& entry : functionStats) {
         memory["runtime_confirmed"] = false;
         item["memory"] = std::move(memory);
 
+        llvm::json::Object pointerAnalysis;
+        pointerAnalysis["available"] = profile.pointerWarningsAvailable;
+        pointerAnalysis["warning_count"] = profile.pointerWarningCount;
+        pointerAnalysis["high_confidence_warning_count"] =
+            profile.highConfidencePointerWarningCount;
+        pointerAnalysis["low_confidence_warning_count"] =
+            profile.lowConfidencePointerWarningCount;
+        pointerAnalysis["evidence"] = "static_ast";
+        pointerAnalysis["runtime_confirmed"] = false;
+        item["pointer_analysis"] = std::move(pointerAnalysis);
+
         llvm::json::Array riskFlags;
 
         if (profile.maximumLoopDepth >= 2)
@@ -4777,15 +4864,23 @@ for (const auto& entry : functionStats) {
         if (profile.memoryWarningCount > 0)
             riskFlags.push_back("static_memory_warnings");
 
+        if (profile.highConfidencePointerWarningCount > 0)
+            riskFlags.push_back("high_confidence_pointer_lifetime_warning");
+
+        if (profile.lowConfidencePointerWarningCount > 0)
+            riskFlags.push_back("low_confidence_pointer_warning");
+
         if (profile.allocationCount > 0)
             riskFlags.push_back("observed_dynamic_allocations");
 
         std::string riskLevel = "low";
-        if (profile.memoryWarningCount > 0 &&
-            (profile.maximumLoopDepth >= 2 || profile.recursive)) {
+        if (profile.highConfidencePointerWarningCount > 0 ||
+            (profile.memoryWarningCount > 0 &&
+             (profile.maximumLoopDepth >= 2 || profile.recursive))) {
             riskLevel = "high";
             ++highRiskCount;
         } else if (profile.memoryWarningCount > 0 ||
+                   profile.pointerWarningCount > 0 ||
                    profile.maximumLoopDepth >= 2 ||
                    profile.recursive) {
             riskLevel = "medium";
@@ -4797,8 +4892,10 @@ for (const auto& entry : functionStats) {
         item["risk_level"] = riskLevel;
         item["risk_flags"] = std::move(riskFlags);
         item["risk_interpretation"] =
-            "Heuristic prioritization based on observed static indicators; "
-            "not a probability, runtime measurement, or proof of a defect.";
+            "Heuristic prioritization based on static complexity, memory, "
+            "call-graph, and pointer-warning indicators; a high-confidence "
+            "pointer lifetime warning independently raises risk to high. "
+            "This is not a probability or runtime measurement.";
 
         item["evidence"] = "static_ast";
         item["runtime_confirmed"] = false;
@@ -4825,7 +4922,8 @@ for (const auto& entry : functionStats) {
     engineeringProfiles["runtime_confirmed"] = false;
     engineeringProfiles["analysis_scope"] =
         "Merged Clang function declarations, AST complexity metrics, "
-        "static call graph observations, and function memory summaries.";
+        "static call graph observations, function memory summaries, "
+        "and confidence-aware pointer warnings.";
     engineeringProfiles["metrics"] = std::move(metrics);
     engineeringProfiles["profiles"] = std::move(profileArray);
 
